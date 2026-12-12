@@ -12,10 +12,48 @@ from fastapi import BackgroundTasks
 from app.models import SearchRequest, SearchResponse, SearchResultItem, SearchType
 
 
+class FakePipeline:
+    def __init__(self, redis: "FakeRedis"):
+        self._redis = redis
+        self._ops: list[tuple] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+    def incr(self, key: str):
+        self._ops.append(("incr", key))
+        return self
+
+    def decr(self, key: str):
+        self._ops.append(("decr", key))
+        return self
+
+    def expire(self, key: str, ttl: int):
+        self._ops.append(("expire", key, ttl))
+        return self
+
+    async def execute(self):
+        results = []
+        for op in self._ops:
+            if op[0] == "incr":
+                results.append(await self._redis.incr(op[1]))
+            elif op[0] == "decr":
+                results.append(await self._redis.decr(op[1]))
+            elif op[0] == "expire":
+                results.append(await self._redis.expire(op[1], op[2]))
+        return results
+
+
 class FakeRedis:
     def __init__(self):
         self.values: dict[str, int | str] = {}
         self.ttls: dict[str, int] = {}
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        return FakePipeline(self)
 
     async def incr(self, key: str) -> int:
         self.values[key] = int(self.values.get(key, 0)) + 1
@@ -449,3 +487,39 @@ async def test_send_feishu_text_never_logs_webhook_url_on_http_error(monkeypatch
 
     assert logged == [{"event": "feishu_alert_http_error", "status": 500}]
     assert "secret-token-123" not in str(logged)
+
+
+async def test_firecrawl_relaxed_freshness_stops_when_second_budget_reservation_exceeds(monkeypatch):
+    from app.budget import ProviderBudgetExceeded
+    from app.models import SearchRequest
+    from app.providers import firecrawl
+
+    posts: list[dict] = []
+
+    class FakeAsyncClient:
+        def __init__(self, timeout: int):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def post(self, post_url: str, json: dict, headers: dict):
+            posts.append(json)
+            return httpx.Response(
+                200, json={"data": {"web": []}, "creditsUsed": 1}, request=httpx.Request("POST", post_url)
+            )
+
+    async def deny_second_call(provider: str) -> None:
+        raise ProviderBudgetExceeded(provider, 1, "2026-12-13")
+
+    monkeypatch.setattr(firecrawl.settings, "FIRECRAWL_API_KEY", "fc-test-key")
+    monkeypatch.setattr(firecrawl.httpx, "AsyncClient", FakeAsyncClient)
+    monkeypatch.setattr(firecrawl, "reserve_provider_call", deny_second_call)
+
+    response = await firecrawl.FirecrawlProvider().search(SearchRequest(query="中文新闻", freshness="pw"))
+    assert len(posts) == 1
+    assert response.results == []
+    assert response.relaxed_freshness is False

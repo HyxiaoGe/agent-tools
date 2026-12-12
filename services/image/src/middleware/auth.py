@@ -13,7 +13,7 @@ from src.models.identity import CallerIdentity
 
 _USER_PATTERN = re.compile(r"[a-zA-Z0-9_.:@-]{1,128}")
 _CORRELATION_PATTERN = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
-_SCENES = frozenset({"chat_image", "image_edit", "validation"})
+_SCENE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 _PROTECTED = frozenset({"/mcp", "/v2/mcp", "/v1/generate", "/v1/models", "/v1/usage", "/v1/billing", "/v1/images"})
@@ -53,7 +53,7 @@ class CallerAuthMiddleware:
         headers = Headers(scope=scope)
         s = self.settings
         scene = headers.get("x-image-scene", "unspecified")
-        if scene not in _SCENES:
+        if not _SCENE_PATTERN.fullmatch(scene):
             scene = "unspecified"
         correlation_id = headers.get("x-request-id")
         if correlation_id and not _CORRELATION_PATTERN.fullmatch(correlation_id):

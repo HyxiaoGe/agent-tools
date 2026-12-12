@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import os
 import time
@@ -250,12 +251,131 @@ async def test_queued_command_runs_when_the_slot_frees_up(make_client):
 
 async def test_workspace_over_quota_refuses_to_run(make_client):
     client = await make_client(workspace_limit_mb=1)
-    await client.put(
+    put = await client.put(
         "/v1/workspaces/c1/file", params={"path": "big.bin"}, content=os.urandom(2 * 1024 * 1024), headers=LINGDRAFT
     )
+    assert put.status_code == 413 and put.json()["error"]["code"] == "workspace_over_quota"
+    assert put.headers["x-upstream-calls"] == "0"
+
+    # 命令在一次巡检周期内写超配额后，后续 /run 与上传均拒绝，直到删掉超额文件
+    seeded = await run(client, "c1", "head -c 2000000 /dev/urandom > outputs/big.bin")
+    assert seeded.status_code == 200 and seeded.json()["workspace"]["over_quota"] is True
     response = await run(client, "c1", "echo hi")
     assert response.status_code == 413 and response.json()["error"]["code"] == "workspace_over_quota"
     assert response.headers["x-upstream-calls"] == "0"
+
+
+async def test_put_file_enforces_workspace_disk_and_entry_quota(make_client):
+    client = await make_client(workspace_limit_mb=1, workspace_max_entries=10)
+    chunk = b"a" * (600 * 1024)
+    first = await client.put("/v1/workspaces/c1/file", params={"path": "a.bin"}, content=chunk, headers=LINGDRAFT)
+    assert first.status_code == 200
+    # 覆盖同名文件且总大小不超配额时放行
+    overwrite = await client.put(
+        "/v1/workspaces/c1/file", params={"path": "a.bin"}, content=b"b" * (700 * 1024), headers=LINGDRAFT
+    )
+    assert overwrite.status_code == 200
+    # 再写第二个文件使累计超 1 MiB 时拒绝且不落盘
+    overflow = await client.put("/v1/workspaces/c1/file", params={"path": "b.bin"}, content=chunk, headers=LINGDRAFT)
+    assert overflow.status_code == 413 and overflow.json()["error"]["code"] == "workspace_over_quota"
+    assert overflow.headers["x-upstream-calls"] == "0"
+    assert (await client.get("/v1/workspaces/c1/file", params={"path": "b.bin"}, headers=LINGDRAFT)).status_code == 404
+
+    # uploads + outputs 占 2 项，a.bin 占第 3 项；再建 7 个小文件触顶 10 项，第 11 项拒绝
+    for index in range(7):
+        res = await client.put(
+            "/v1/workspaces/c1/file", params={"path": f"f{index}.txt"}, content=b"x", headers=LINGDRAFT
+        )
+        assert res.status_code == 200
+    too_many = await client.put("/v1/workspaces/c1/file", params={"path": "f7.txt"}, content=b"x", headers=LINGDRAFT)
+    assert too_many.status_code == 413 and too_many.json()["error"]["code"] == "workspace_over_quota"
+
+
+async def test_file_reads_are_not_blocked_while_run_queues_for_global_slot(make_client):
+    client = await make_client(queue_wait_seconds=10)
+    await client.put("/v1/workspaces/c2/file", params={"path": "note.txt"}, content=b"hello", headers=LINGDRAFT)
+    first = asyncio.create_task(run(client, "c1", "sleep 30"))
+    await wait_until_running(client, "c1")
+    queued = asyncio.create_task(run(client, "c2", "cat note.txt"))
+    try:
+        await asyncio.sleep(0.1)
+        listed = await asyncio.wait_for(client.get("/v1/workspaces/c2/files", headers=LINGDRAFT), timeout=1.0)
+        assert listed.status_code == 200
+        assert listed.json()["files"] == [{"path": "note.txt", "size": 5}]
+    finally:
+        await client.post("/v1/workspaces/c1/cancel", headers=LINGDRAFT)
+        await asyncio.wait_for(first, 10)
+    second = await asyncio.wait_for(queued, 10)
+    assert second.status_code == 200 and second.json()["stdout"] == "hello"
+
+
+async def test_idle_workspace_locks_are_garbage_collected(client):
+    for index in range(10):
+        await client.put(f"/v1/workspaces/w{index}/file", params={"path": "a.txt"}, content=b"x", headers=LINGDRAFT)
+    await run(client, "w0", "echo ok")
+    gc.collect()
+    workspaces = client.app.state.workspaces
+    assert len(workspaces._io_locks) == 0
+    assert len(workspaces._run_locks) == 0
+
+
+async def test_run_does_not_hold_global_slot_while_waiting_on_workspace_io_lock(make_client):
+    client = await make_client(queue_wait_seconds=3)
+    workspaces = client.app.state.workspaces
+    io_lock = workspaces._get_lock(workspaces._io_locks, ("lingdraft", "c1"))
+    await io_lock.acquire()
+    blocked_run = asyncio.create_task(run(client, "c1", "echo c1"))
+    try:
+        await asyncio.sleep(0.05)
+        # c1 因自身文件锁忙碌退让全局槽，c2 仍能立即拿到唯一的全局槽跑完
+        other = await asyncio.wait_for(run(client, "c2", "echo c2"), timeout=2.0)
+        assert other.status_code == 200 and other.json()["stdout"] == "c2\n"
+    finally:
+        io_lock.release()
+    finished = await asyncio.wait_for(blocked_run, timeout=5.0)
+    assert finished.status_code == 200 and finished.json()["stdout"] == "c1\n"
+
+
+async def test_workspace_deleted_while_run_is_queued_returns_404_instead_of_recreating(make_client):
+    client = await make_client(queue_wait_seconds=10)
+    await client.put("/v1/workspaces/c2/file", params={"path": "a.txt"}, content=b"hello", headers=LINGDRAFT)
+    first = asyncio.create_task(run(client, "c1", "sleep 30"))
+    await wait_until_running(client, "c1")
+    queued = asyncio.create_task(run(client, "c2", "cat a.txt"))
+    try:
+        await asyncio.sleep(0.1)
+        deleted = await client.delete("/v1/workspaces/c2", headers=LINGDRAFT)
+        assert deleted.status_code == 200 and deleted.json() == {"deleted": True}
+    finally:
+        await client.post("/v1/workspaces/c1/cancel", headers=LINGDRAFT)
+        await asyncio.wait_for(first, 10)
+    second = await asyncio.wait_for(queued, 10)
+    assert second.status_code == 404 and second.json()["error"]["code"] == "workspace_not_found"
+    assert second.headers["x-upstream-calls"] == "0"
+    assert not (Path(client.app.state.workspaces._root) / "lingdraft" / "c2").exists()
+
+
+async def test_run_is_not_starved_by_continuous_put_file_on_same_workspace(make_client):
+    client = await make_client(queue_wait_seconds=3)
+    stop_writers = False
+
+    async def writer():
+        idx = 0
+        while not stop_writers:
+            await client.put(
+                "/v1/workspaces/c1/file", params={"path": "stream.txt"}, content=f"v{idx}".encode(), headers=LINGDRAFT
+            )
+            idx += 1
+
+    writer_task = asyncio.create_task(writer())
+    try:
+        await asyncio.sleep(0.05)
+        result = await asyncio.wait_for(run(client, "c1", "cat stream.txt"), timeout=3.0)
+        assert result.status_code == 200
+        assert result.json()["stdout"].startswith("v")
+    finally:
+        stop_writers = True
+        await writer_task
 
 
 async def test_command_that_fills_the_disk_is_killed(make_client):

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.config
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -174,10 +175,11 @@ async def test_health_route_is_served_without_mcp_handshake(converter):
     assert response.json() == {"status": "ok"}
 
 
-def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere():
-    from app.server import HTTP_CLIENT_LOGGERS, RedactKey, _configure_logging
+def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere(capsys, caplog):
+    from app.server import HTTP_CLIENT_LOGGERS, RedactKey, _configure_logging, _uvicorn_log_config
 
     _configure_logging("secret-key-123")
+    logging.config.dictConfig(_uvicorn_log_config("secret-key-123"))
     assert {logging.getLogger(name).level for name in HTTP_CLIENT_LOGGERS} == {logging.WARNING}
     assert "httpx2" in HTTP_CLIENT_LOGGERS
 
@@ -201,4 +203,25 @@ def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere():
     )
     redact.filter(other)
     assert other.getMessage() == "GET /convert?locations=1,2&key=<redacted>&output=json"
+
+    # 实测 fastmcp.server.server（冒泡到根 handler）、uvicorn.error、uvicorn.access（独立 handler）全部脱敏。
+    capsys.readouterr()
+    caplog.clear()
+    for logger_name in ("fastmcp.server.server", "uvicorn.error"):
+        try:
+            raise RuntimeError("boom https://mcp.amap.com/mcp?key=secret-key-123&other=1")
+        except RuntimeError:
+            logging.getLogger(logger_name).exception("failed url?key=secret-key-123")
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1000", "POST", "/mcp?key=secret-key-123&x=1", "1.1", 200
+    )
+    captured = capsys.readouterr()
+    assert "secret-key-123" not in caplog.text and "key=<redacted>" in caplog.text
+    assert "secret-key-123" not in (captured.out + captured.err)
+    assert (captured.out + captured.err).count("key=<redacted>") >= 3
+    from fastmcp.utilities.logging import temporary_log_level
+
+    with temporary_log_level("DEBUG"):
+        assert logging.getLogger("fastmcp").handlers == []
+    assert logging.getLogger("fastmcp").handlers == []
     assert all(isinstance(f, RedactKey) for f in logging.getLogger().handlers[0].filters)

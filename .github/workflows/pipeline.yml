@@ -762,7 +762,10 @@ jobs:
   # 各服务并行部署；网关最后上，保证它转发到的都是本次提交的服务。
   deploy-gateway:
     needs: [changes, sync, publish, deploy-image, deploy-search, deploy-reader, deploy-trends, deploy-amap, deploy-context7, deploy-weather, deploy-flyai, deploy-tmap, deploy-maps, deploy-sandbox]
-    if: always() && needs.sync.result == 'success' && needs.publish.result == 'success' && needs.changes.outputs.gateway_deploy == 'true'
+    if: >-
+      always() && needs.sync.result == 'success' && needs.publish.result == 'success' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+      needs.changes.outputs.gateway_deploy == 'true'
     runs-on: [self-hosted, dev-agent-tools]
     steps:
       - name: Record start time

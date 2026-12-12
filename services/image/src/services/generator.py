@@ -7,7 +7,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import anyio
@@ -55,6 +55,9 @@ from src.services.providers.common import (
     caller_identity as _caller_identity,
 )
 from src.services.providers.common import (
+    get_log_fields as _get_log_fields,
+)
+from src.services.providers.common import (
     log_fields as _log_fields,
 )
 from src.services.providers.common import (
@@ -72,7 +75,7 @@ from src.services.providers.common import (
 from src.services.providers.common import (
     usage_run as _usage_run,
 )
-from src.services.quota import QuotaExceeded, QuotaUnavailable, reserve, seconds_until_reset
+from src.services.quota import QuotaExceeded, QuotaUnavailable, release, reserve, seconds_until_reset
 from src.services.reference_search import GENERATION_TTL, SearchOutcome, find_references
 from src.services.references import ReferenceImage, ReferenceImageError, image_size, load_reference_images
 from src.services.routing import RoutingPolicy, current_policy
@@ -135,7 +138,7 @@ def save_image(image_bytes: bytes, gen_id: str, fmt: str, storage_dir: str) -> s
 
 
 def _cached_response(cached: dict, requested_model: str) -> GenerateResponse:
-    _log_fields.get({}).update(artifact_app_id=cached.get("app_id"), artifact_subject=cached.get("subject"))
+    _get_log_fields().update(artifact_app_id=cached.get("app_id"), artifact_subject=cached.get("subject"))
     return GenerateResponse(
         id=cached["id"],
         image_url=cached["image_url"],
@@ -210,10 +213,10 @@ async def handle_generate(
     finally:
         if store:
             record = {
-                **_log_fields.get({}),
+                **_get_log_fields(),
                 "outcome": outcome,
                 "error_code": error_code,
-                "generation_id": result.id if result else _log_fields.get({}).get("generation_id"),
+                "generation_id": result.id if result else _get_log_fields().get("generation_id"),
                 "duration_ms": int((time.monotonic() - started) * 1000),
             }
             if result:
@@ -469,9 +472,10 @@ async def _call_model(
         remaining = budget.remaining()
         reserved = remaining - reserve_seconds
         timeout = min(timeout, max(0, reserved if reserved >= settings.min_model_budget_seconds else remaining))
-    _log_fields.get().update(active_model=model, model_budget_seconds=timeout, stage="generation")
+    _get_log_fields().update(active_model=model, model_budget_seconds=timeout, stage="generation")
     state = ModelAttempt(time.monotonic() + timeout)
     token = _model_attempt.set(state)
+    reserved_day: date | None = None
     try:
         if timeout < settings.min_model_budget_seconds:
             raise GenerationError(
@@ -479,7 +483,7 @@ async def _call_model(
                 "Not enough time remains to start this model.",
                 timeout_fallback_allowed=True,
             )
-        await _reserve_quota(model, policy, settings)
+        reserved_day = await _reserve_quota(model, policy, settings)
         try:
             with GENERATION_DURATION.labels(model=model).time(), anyio.fail_after(timeout):
                 return await _invoke_model(request, model, policy, settings, http_client, references, prompt_ctx)
@@ -491,6 +495,9 @@ async def _call_model(
                 timeout_fallback_allowed=not state.response_received,
             ) from None
     except GenerationError as e:
+        if reserved_day is not None and not state.submitted:
+            await _release_quota(model, policy, reserved_day)
+            reserved_day = None
         e.model = e.model or model
         if e.code == ErrorCode.UPSTREAM_TIMEOUT:
             logger.warning(
@@ -502,22 +509,34 @@ async def _call_model(
             )
         GENERATION_ERRORS.labels(model=model, error_type=e.code.value).inc()
         raise
+    except BaseException:
+        if reserved_day is not None and not state.submitted:
+            with anyio.CancelScope(shield=True):
+                await _release_quota(model, policy, reserved_day)
+            reserved_day = None
+        raise
     finally:
         _model_attempt.reset(token)
 
 
-async def _reserve_quota(model: str, policy: RoutingPolicy, settings: Settings) -> None:
+async def _reserve_quota(model: str, policy: RoutingPolicy, settings: Settings) -> date | None:
     redis = _quota_redis.get()
     if redis is None:
-        return
+        return None
     try:
-        await reserve(redis, settings, policy.provider_for_model(model), limits=policy.daily_limits)
+        return await reserve(redis, settings, policy.provider_for_model(model), limits=policy.daily_limits)
     except QuotaExceeded as e:
         raise GenerationError(
             ErrorCode.QUOTA_EXCEEDED, upstream_detail=str(e), retry_after=seconds_until_reset()
         ) from None
     except QuotaUnavailable:
         raise GenerationError(ErrorCode.ADMISSION_UNAVAILABLE) from None
+
+
+async def _release_quota(model: str, policy: RoutingPolicy, day: date) -> None:
+    redis = _quota_redis.get()
+    if redis is not None:
+        await release(redis, policy.provider_for_model(model), day)
 
 
 async def _invoke_model(
@@ -571,7 +590,7 @@ async def _load_references(
             references = await load_reference_images(request.reference_images, settings, http_client)
     except ReferenceImageError as e:
         raise GenerationError(ErrorCode.INVALID_PARAMS, e.message, fields=["reference_images"]) from None
-    _log_fields.get().update(
+    _get_log_fields().update(
         reference_count=len(references),
         reference_bytes=sum(len(r.data) for r in references),
         reference_ms=int((time.perf_counter() - started) * 1000),
@@ -599,7 +618,7 @@ async def _find_references(
         outcome = await find_references(
             request.reference_subject, slots, settings, cache.redis, http_client, request.no_cache
         )
-    _log_fields.get().update(
+    _get_log_fields().update(
         reference_search_status=outcome.status,
         reference_search_cached=outcome.cached,
         reference_candidates=outcome.candidates,
@@ -645,7 +664,7 @@ async def _generate_with_fallback(
         first_failure = {"model": model, "code": e.code.value}
 
     tried: list[dict[str, str]] = [first_failure]
-    _log_fields.get()["fallback_tried"] = tried
+    _get_log_fields()["fallback_tried"] = tried
     previous = model
     for i, fallback in enumerate(fallbacks):
         budget = current_budget()
@@ -688,7 +707,7 @@ async def _from_cache(
     if copy is None:
         logger.info("owned_cache_stale", cached_id=cached.get("id"))
         return None
-    _log_fields.get().update(generation_id=copy.id, artifact_app_id=caller.app_id, artifact_subject=caller.subject)
+    _get_log_fields().update(generation_id=copy.id, artifact_app_id=caller.app_id, artifact_subject=caller.subject)
     return StoredGenerateResult(
         image=copy.public(),
         requested_model=model,
@@ -725,7 +744,7 @@ async def _save_owned(
             model=actual_model,
             upstream_detail="owned image: unsupported format or unreadable size",
         ) from None
-    _log_fields.get().update(
+    _get_log_fields().update(
         generation_id=record.id,
         artifact_app_id=caller.app_id,
         artifact_subject=caller.subject,
@@ -763,10 +782,10 @@ async def _generate(
 ) -> GenerateResponse | StoredGenerateResult:
     """Orchestrate generation: validate → cache check → generate (with fallback) → save → cache set."""
     _validate(request, model, policy)
-    _log_fields.get()["stage"] = "cache"
+    _get_log_fields()["stage"] = "cache"
     fallbacks, fallback_source = _resolve_fallback(request, model, settings, policy)
     fallback_key = ",".join(fallbacks) or None
-    _log_fields.get().update(fallback_model=fallback_key, fallback_source=fallback_source)
+    _get_log_fields().update(fallback_model=fallback_key, fallback_source=fallback_source)
 
     cache_key = compute_cache_key(
         request.prompt,
@@ -800,7 +819,7 @@ async def _generate(
             raise GenerationError(ErrorCode.GENERATION_IN_PROGRESS)
 
     try:
-        _log_fields.get()["stage"] = "references"
+        _get_log_fields()["stage"] = "references"
         references = await _load_references(request, settings, http_client)
         is_edit = bool(owned is not None and owned.source is not None and owned.source_data is not None)
         if is_edit:
@@ -813,7 +832,7 @@ async def _generate(
         has_found_refs = bool(outcome is not None and outcome.images)
         if outcome is not None:
             if outcome.images:
-                _log_fields.get()["reference_hint_added"] = True
+                _get_log_fields()["reference_hint_added"] = True
             references += outcome.images
             reference_urls += outcome.urls
             reference_search = ReferenceSearchInfo(
@@ -834,7 +853,7 @@ async def _generate(
         budget = current_budget()
         if budget is not None:
             await budget.checkpoint()
-        _log_fields.get()["stage"] = "persist"
+        _get_log_fields()["stage"] = "persist"
 
         grounding_used = _grounding_applies(request, actual_model, policy)
         if owned is not None:
@@ -844,10 +863,10 @@ async def _generate(
         gen_id = str(uuid.uuid4())
         filename = save_image(image_bytes, gen_id, fmt, settings.storage_dir)
         caller = _caller_identity.get()
-        _log_fields.get().update(generation_id=gen_id, artifact_app_id=caller.app_id, artifact_subject=caller.subject)
+        _get_log_fields().update(generation_id=gen_id, artifact_app_id=caller.app_id, artifact_subject=caller.subject)
         dimensions = image_size(image_bytes)
         if dimensions:
-            _log_fields.get()["output_size"] = f"{dimensions[0]}x{dimensions[1]}"
+            _get_log_fields()["output_size"] = f"{dimensions[0]}x{dimensions[1]}"
 
         image_url = f"{settings.static_url_prefix}/{filename}"
         created_at = datetime.now(UTC).isoformat()

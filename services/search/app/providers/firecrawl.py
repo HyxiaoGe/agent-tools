@@ -1,5 +1,6 @@
 import httpx
 
+from app.budget import ProviderBudgetExceeded, reserve_provider_call
 from app.config import settings
 from app.logger import get_logger
 from app.models import (
@@ -55,7 +56,10 @@ class FirecrawlProvider:
             if not results and self._should_relax_freshness(request, payload):
                 relaxed_payload = {key: value for key, value in payload.items() if key != "tbs"}
                 try:
+                    await reserve_provider_call("firecrawl")
                     relaxed_data = await self._post_search(client, relaxed_payload, headers)
+                except ProviderBudgetExceeded:
+                    log.warning("firecrawl_relaxed_freshness_budget_exceeded", query=request.query)
                 except httpx.HTTPError as exc:
                     log.warning("firecrawl_relaxed_freshness_failed", query=request.query, error=str(exc))
                 else:

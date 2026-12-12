@@ -504,3 +504,50 @@ async def test_product_limit_alerts_name_the_product(tmp_path):
     assert "lingdraft 今日已调用 flyai 1 次" in sent[0]
     assert "lingdraft 今日调用 flyai 已达该产品的每日上限 2 次" in sent[1]
     assert "PRODUCTS.lingdraft.daily_limits" in sent[1]
+
+
+async def test_oversized_or_unparseable_mcp_posts_still_consume_daily_limit(tmp_path):
+    gateway = App(make_settings(tmp_path, "search=2"))
+    big_call = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_web","pad":"' + (b"a" * 70000) + b'"}}'
+    )
+    batch_call = b'[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_web"}}]'
+    async with gateway as http:
+        # 协议探测（如 mcp 2.3 的 server/discover）、列表查询与客户端 JSON-RPC response 均不扣额度
+        for free_msg in (
+            {"jsonrpc": "2.0", "id": 1, "method": "server/discover"},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "prompts/list"},
+            {"jsonrpc": "2.0", "id": 4, "result": {}},
+        ):
+            res = await http.post("/search/mcp", headers=auth(), json=free_msg)
+            assert res.status_code == 200
+        r1 = await http.post("/search/mcp", headers=auth(), content=big_call)
+        r2 = await http.post("/search/mcp", headers=auth(), content=batch_call)
+        r3 = await http.post("/search/mcp", headers=auth(), json=TOOL_CALL)
+        # GET / DELETE 会话消息不计入上限
+        sse = await http.get("/search/mcp", headers=auth())
+    assert [r1.status_code, r2.status_code, r3.status_code, sse.status_code] == [200, 200, 429, 200]
+
+
+async def test_percent_encoded_path_is_reencoded_to_prevent_double_decode_bypass(tmp_path):
+    seen_paths: list[bytes] = []
+
+    def transport(service: str) -> httpx.MockTransport:
+        def handle(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.raw_path)
+            return _ok()
+
+        return httpx.MockTransport(handle)
+
+    settings = make_settings(tmp_path, "sandbox=1")
+    app = create_app(settings, {name: transport(name) for name in SERVICES})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as http:
+            # %2572un 在网关解码一次为 %72un，重新编码后发给上游的是 %2572un（上游解码后仍是 %72un 而非 run）
+            await http.post("/sandbox/v1/workspaces/w1/%2572un", headers=auth(), json={"command": "id"})
+            # 含单次编码 %3f（解码为 ?）重新编码为 %3F，不触发 InvalidURL，也不会吞额度
+            r_q = await http.post("/sandbox/v1/workspaces/w1/%3f", headers=auth(), json={})
+    assert seen_paths[0].rstrip(b"?") == b"/v1/workspaces/w1/%2572un"
+    assert seen_paths[1].rstrip(b"?") == b"/v1/workspaces/w1/%3F"
+    assert r_q.status_code == 200

@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import math
 import time
+from contextlib import suppress
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -63,8 +64,8 @@ def _key(provider: str, kind: str, day: date) -> str:
     return f"{PREFIX}{provider}:{kind}:{day.isoformat()}"
 
 
-async def reserve(redis, settings: Settings, provider: str, limits: dict[str, int] | None = None) -> None:
-    """占一个名额；超额抛 QuotaExceeded，Redis 出错抛 QuotaUnavailable。未设上限的上游也计数，只是不拦。"""
+async def reserve(redis, settings: Settings, provider: str, limits: dict[str, int] | None = None) -> date:
+    """占一个名额并返回所属自然日；超额抛 QuotaExceeded，Redis 出错抛 QuotaUnavailable。未设上限的上游也计数，只是不拦。"""
     effective_limits = limits if limits is not None else current_policy(settings).daily_limits
     limit = effective_limits.get(provider)
     day = beijing_today()
@@ -88,7 +89,7 @@ async def reserve(redis, settings: Settings, provider: str, limits: dict[str, in
         logger.warning("provider_quota_unavailable", provider=provider)
         raise QuotaUnavailable from None
     if limit is None:
-        return
+        return day
     if used > limit:
         logger.warning("provider_daily_quota_exceeded", provider=provider, limit=limit)
         if rejected == 1:
@@ -99,11 +100,30 @@ async def reserve(redis, settings: Settings, provider: str, limits: dict[str, in
             )
         raise QuotaExceeded(provider, limit)
     if limit and used == max(1, math.ceil(limit * settings.quota_alert_ratio)):
-        _alert(
-            settings,
-            f"【image-service】{provider} 今日上游已调用 {used:,} 次，达到每日上限 {limit:,} 的 "
-            f"{settings.quota_alert_ratio:.0%}。用满后当天跳过该上游，北京时间 0 点重置。",
-        )
+        warned_key = _key(provider, "warned", day)
+        should_warn = True
+        with suppress(Exception), anyio.move_on_after(REDIS_TIMEOUT_SECONDS):
+            should_warn = bool(await redis.set(warned_key, 1, nx=True, ex=COUNTER_TTL_SECONDS))
+        if should_warn:
+            _alert(
+                settings,
+                f"【image-service】{provider} 今日上游已调用 {used:,} 次，达到每日上限 {limit:,} 的 "
+                f"{settings.quota_alert_ratio:.0%}。用满后当天跳过该上游，北京时间 0 点重置。",
+            )
+    return day
+
+
+async def release(redis, provider: str, day: date) -> None:
+    """预占配额后因本地失败、超时或请求取消未能实际发往上游时退回名额。
+    不执行 DEL（0 值带 TTL 键无害，避免误删并发 INCR）；原键已过期使 DECR 得负数时用可交换的 INCR 补回。"""
+    calls_key = _key(provider, "calls", day)
+    with suppress(Exception), anyio.move_on_after(REDIS_TIMEOUT_SECONDS, shield=True):
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.decr(calls_key)
+            pipe.expire(calls_key, COUNTER_TTL_SECONDS)
+            used, _ = await pipe.execute()
+        if used < 0:
+            await redis.incr(calls_key)
 
 
 async def daily_summary(redis, settings: Settings, day: date, limits: dict[str, int] | None = None) -> dict:

@@ -254,6 +254,11 @@ async def test_only_http_urls(client, web, url):
         "http://[::1]/a.png",
         "http://169.254.169.254/latest/meta-data",
         "https://intranet.example.com/a.png",  # resolves to 10.0.0.5
+        "https://img.example.com:8090/a.png",  # non-standard port
+        "https://user:pass@img.example.com/a.png",  # credentials in URL
+        "http://[64:ff9b::7f00:1]/a.png",  # RFC 6052 NAT64
+        "http://[::7f00:1]/a.png",  # IPv4-compatible IPv6
+        "http://224.0.0.1/a.png",  # multicast
     ],
 )
 async def test_private_addresses_are_refused(client, web, url):

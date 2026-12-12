@@ -352,9 +352,14 @@ def render_report_card(
         if summary is None or not summary.get("available", False):
             attention.append(f"{_card_name(name)}：上游数据未取到")
             continue
-        fallback = summary.get("fallback") or {}
-        if sum(fallback.values()):
-            attention.append(f"{_card_name(name)}：转备用 {sum(fallback.values()):,} 次")
+        fallback = summary.get("fallback")
+        fallback_total = (
+            sum(fallback.values())
+            if isinstance(fallback, dict)
+            else (summary.get("fallbacks") if isinstance(summary.get("fallbacks"), int) else 0)
+        )
+        if fallback_total:
+            attention.append(f"{_card_name(name)}：转备用 {fallback_total:,} 次")
         quota_hits = sum(p.get("quota", 0) for p in summary.get("providers", []))
         skipped = sum(p.get("skipped", 0) for p in summary.get("providers", []))
         if quota_hits or skipped:
@@ -475,11 +480,15 @@ def _save_state(path: Path, state: dict, today: date) -> None:
     cutoff = (today - timedelta(days=_STATE_KEEP_DAYS)).isoformat()
     state = {day: entry for day, entry in state.items() if day >= cutoff}
     path.parent.mkdir(parents=True, exist_ok=True)
-    # 先写临时文件再替换，避免写一半时进程退出留下坏文件。
+    # 先写临时文件再替换，避免写一半时进程退出留下坏文件；写失败时清掉临时文件。
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".daily_report_state.")
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 async def run_due_report(settings: Settings, clients: Mapping[str, httpx.AsyncClient], now: datetime) -> str | None:

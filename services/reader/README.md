@@ -4,7 +4,7 @@
 
 两种接法，读取走同一段（`main.read_page`）：
 
-- REST `GET /read`：线上 Fusion 的 `url_read` 在用，返回上游原文，包装头剥离、截断、网址检查由调用方自己做；保持不变。
+- REST `GET /read`：线上 Fusion 的 `url_read` 在用，返回上游原文，包装头剥离与截断由调用方自己做；入口同样拦截私网地址、内网主机名、私网 DNS 与 URL 账密（保留查询串兼容）。
 - MCP 工具 `read_page`（`/mcp`，经网关 `/reader/mcp`）：给产品的模型直接用，网址检查、正文整理、失败分类和英文说明都在服务里，见 [MCP](#mcp-read_page)。
 
 ## 接口
@@ -43,7 +43,8 @@
 | 429 | `daily_quota_exceeded` | Jina 今日额度已用完（见[每日上游额度](#每日上游额度)），不要重试，北京时间 0 点重置 |
 | 502 | `upstream_auth` | Jina 号池全部 key 不可用 |
 | 502 | `upstream_error` / `request_error` | Jina 返回其他错误或请求失败 |
-| 422 | — | URL 格式无效 |
+| 422 | — | 入口 URL 校验不通过（`detail` 仍为字符串 `"URL 格式无效"`，兼容既有调用方） |
+| 422 | `unsafe_url` | 直连过程发现跳转目标指向私网/保留地址或携带账号密码，中止回退第三方（`detail` 为结构化错误对象） |
 
 ### `GET /usage/daily[?day=YYYY-MM-DD]`
 

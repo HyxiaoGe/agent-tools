@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 from src import __version__
 from src.models.response import HealthResponse
@@ -12,19 +13,19 @@ from src.services.usage import usage_store
 router = APIRouter()
 
 
-@router.get("/health", response_model=HealthResponse)
-async def health(request: Request) -> HealthResponse:
+@router.get("/health", response_model=HealthResponse, responses={503: {"model": HealthResponse}})
+async def health(request: Request) -> HealthResponse | JSONResponse:
     settings = request.app.state.settings
     cache = request.app.state.cache
 
     checks: dict[str, str] = {}
 
-    # Check Redis
+    # Check Redis (脱敏异常详情，避免向公开免密接口回显内部连接与地址报错)
     try:
         redis_ok = await cache.ping()
         checks["redis"] = "ok" if redis_ok else "error: ping returned false"
-    except Exception as e:
-        checks["redis"] = f"error: {e}"
+    except Exception:
+        checks["redis"] = "error: redis unavailable"
 
     # Check storage directory
     storage_path = Path(settings.storage_dir)
@@ -45,9 +46,11 @@ async def health(request: Request) -> HealthResponse:
     # Determine overall status
     all_ok = all(v == "ok" for v in checks.values())
     status = "healthy" if all_ok else "degraded"
-
-    return HealthResponse(
+    body = HealthResponse(
         status=status,
         version=__version__,
         checks=checks,
     )
+    if not all_ok:
+        return JSONResponse(status_code=503, content=body.model_dump())
+    return body

@@ -47,6 +47,9 @@ class ReaderServiceTests(unittest.IsolatedAsyncioTestCase):
         direct_patch = patch("main.read_direct", new=AsyncMock(return_value=None))
         self.read_direct = direct_patch.start()
         self.addCleanup(direct_patch.stop)
+        dns_patch = patch("url_safety.resolves_to_private", new=AsyncMock(return_value=False))
+        dns_patch.start()
+        self.addCleanup(dns_patch.stop)
 
     @staticmethod
     async def _hang(*_args, **_kwargs):
@@ -1503,6 +1506,9 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.provider, "direct")
         self.assertEqual(response.attempts, 1)
         self.assertEqual(response.title, "测试文章标题")
+        # 入口预检与直连首跳共用一次并发 A/AAAA DoH，不再重复发 4 次 DoH
+        doh_calls = [r for r in self.requests if r.url.host == "223.5.5.5"]
+        self.assertEqual(len(doh_calls), 2)
         tavily.assert_not_awaited()
         jina.assert_not_awaited()
 
@@ -1515,12 +1521,59 @@ class DirectReadTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.provider, "tavily")
         tavily.assert_awaited_once()
-        self.assertEqual(self.requests, [])
+        self.assertEqual(self._page_requests(), [])
 
     def test_container_ships_direct_read_module(self):
         dockerfile = Path(__file__).with_name("Dockerfile").read_text()
         self.assertIn("direct_read.py", dockerfile)
         self.assertIn("code_blocks.py", dockerfile)
+
+    async def test_read_url_rejects_private_hosts_and_aborts_on_private_redirect(self):
+        for unsafe_url in (
+            "http://127.0.0.1/admin",
+            "http://search-service:8080/search",
+            "http://[64:ff9b::7f00:1]/a",
+            "https://user:pass@news.example.com/a",
+        ):
+            with self.subTest(url=unsafe_url):
+                with self.assertRaises(HTTPException) as raised:
+                    await main.read_url(unsafe_url)
+                self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(self.requests, [])
+
+        self.dns["internal.example.com"] = ["10.0.0.8"]
+        self.pages[("news.example.com", "/jump")] = httpx.Response(
+            302, headers={"location": "http://internal.example.com/secret"}
+        )
+        with patch("main._tavily_pool", main.TavilyKeyPool(["tvly-test"])), patch(
+            "main._read_with_tavily", new=AsyncMock()
+        ) as tavily, patch("main._fetch_jina", new=AsyncMock()) as jina:
+            with self.assertRaises(HTTPException) as raised:
+                await main.read_url("https://news.example.com/jump")
+            self.assertEqual(raised.exception.status_code, 422)
+            self.assertEqual(raised.exception.detail["kind"], "unsafe_url")
+            tavily.assert_not_awaited()
+            jina.assert_not_awaited()
+
+        # full=true 跳过直连时，解析到私网的域名同样在发往第三方前被 422 拦下
+        with patch("main._tavily_pool", main.TavilyKeyPool(["tvly-test"])), patch(
+            "main._read_with_tavily", new=AsyncMock()
+        ) as tavily:
+            with self.assertRaises(HTTPException) as raised:
+                await main.read_url("https://internal.example.com/doc", full=True)
+            self.assertEqual(raised.exception.status_code, 422)
+            tavily.assert_not_awaited()
+
+        # 跳转到 weixin:// / intent:// 等非 HTTP 协议不是私网地址，不应误判为 unsafe_url，保持回退第三方行为
+        self.pages[("news.example.com", "/app-scheme")] = httpx.Response(
+            302, headers={"location": "weixin://dl/business/?t=abc"}
+        )
+        with patch("main._tavily_pool", main.TavilyKeyPool(["tvly-test"])), patch(
+            "main._read_with_tavily", new=AsyncMock(return_value=("# 落地页正文", "落地页"))
+        ) as tavily, patch("main._fetch_jina", side_effect=ReaderServiceTests._hang):
+            fallback_res = await main.read_url("https://news.example.com/app-scheme")
+        self.assertEqual(fallback_res.provider, "tavily")
+        tavily.assert_awaited_once()
 
 
 def _doc(body: str) -> bytes:

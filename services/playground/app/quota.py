@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import sqlite3
 from contextlib import contextmanager
@@ -9,6 +10,22 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SITE = "__site__"
+
+
+def _normalize_address(address: str) -> str:
+    raw = address.strip()
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return address
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        network = ipaddress.IPv6Network((ip, 64), strict=False)
+        return f"{network.network_address.exploded}/64"
+    return str(ip)
 
 
 class LimitError(Exception):
@@ -48,7 +65,8 @@ class QuotaCounter:
         return self.clock().astimezone(SHANGHAI)
 
     def identity(self, address):
-        return "visitor_" + hmac.new(self.salt, address.encode(), hashlib.sha256).hexdigest()[:32]
+        normalized = _normalize_address(address)
+        return "visitor_" + hmac.new(self.salt, normalized.encode(), hashlib.sha256).hexdigest()[:32]
 
     def _rows(self, db, day, identity):
         return {

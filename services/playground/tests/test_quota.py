@@ -1,3 +1,4 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -6,7 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.limits import LimitError
+from app.limits import Limiter, LimitError
 from app.main import create_app
 from app.quota import QuotaCounter
 from tests.test_playground import settings, upstream
@@ -139,3 +140,37 @@ def test_database_failure_rejects_calls_before_gateway(monkeypatch):
         result = client.post("/api/run", json={"tool": "search_web", "arguments": {"query": "Python"}})
         assert result.status_code == 503
         assert result.json()["error"]["code"] == "quota_unavailable"
+
+
+def test_ipv6_same_64_prefix_and_ipv4_mapped_share_identity(tmp_path):
+    counter = QuotaCounter(settings(quota_db_path=str(tmp_path / "ipv6.sqlite3")))
+    first_v6 = counter.identity("2001:db8:abcd:1234::1")
+    rotated_v6 = counter.identity("2001:db8:abcd:1234:dead:beef:cafe:9999")
+    other_subnet = counter.identity("2001:db8:abcd:1235::1")
+    assert first_v6 == rotated_v6
+    assert first_v6 != other_subnet
+    assert counter.identity("203.0.113.25") == counter.identity("::ffff:203.0.113.25")
+
+
+def test_limiter_evicts_idle_visitors_when_max_visitors_reached(tmp_path, monkeypatch):
+    tick = [1000.0]
+    monkeypatch.setattr("app.limits.time.monotonic", lambda: tick[0])
+    limiter = Limiter(settings(quota_db_path=str(tmp_path / "visitors.sqlite3"), max_visitors=2))
+
+    async def scenario():
+        async with limiter.admit("v1"):
+            pass
+        async with limiter.admit("v2"):
+            pass
+        # 60 秒窗口内两个访客刚活跃过，第三个被拒
+        with pytest.raises(LimitError) as busy:
+            async with limiter.admit("v3"):
+                pass
+        assert busy.value.code == "busy"
+        # 超过 60 秒空闲后自动淘汰旧访客，新访客放行
+        tick[0] += 61.0
+        async with limiter.admit("v3"):
+            pass
+        assert "v3" in limiter.visitors and len(limiter.visitors) == 1
+
+    asyncio.run(scenario())

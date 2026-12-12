@@ -114,6 +114,8 @@ class Settings(BaseSettings):
     pool_wait_seconds: float = 5
 
     max_request_body_bytes: int = 10 * 1024 * 1024
+    # sandbox 单文件上限为 20 MB，网关按同一上限放行。
+    sandbox_max_request_body_bytes: int = 20 * 1024 * 1024
 
     usage_db_path: str = "storage/usage.sqlite3"
     usage_retention_days: int = 90

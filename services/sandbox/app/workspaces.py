@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import logging
 import os
@@ -17,6 +18,7 @@ import socket
 import stat
 import subprocess
 import time
+import weakref
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -39,8 +41,40 @@ _PROBE_INTERVAL = 10.0
 
 # 宿主上的数据目录：绝对路径，只含不会被 --mount 的解析拆开的字符。
 _HOST_PATH_PATTERN = re.compile(r"/[A-Za-z0-9_./ -]*")
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_NOT_A_DIRECTORY = (errno.ELOOP, errno.ENOTDIR, errno.EMLINK)
 
 Key = tuple[str, str]
+
+
+class _WorkspaceLock:
+    """带等待计数的协程锁：locked() 为 False 时保证下一次 acquire() 零挂起立即拿到锁。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._holders = 0
+
+    def locked(self) -> bool:
+        return self._holders > 0
+
+    async def acquire(self) -> None:
+        self._holders += 1
+        try:
+            await self._lock.acquire()
+        except BaseException:
+            self._holders -= 1
+            raise
+
+    def release(self) -> None:
+        self._holders -= 1
+        self._lock.release()
+
+    async def __aenter__(self) -> _WorkspaceLock:
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self.release()
 
 
 class ServiceError(Exception):
@@ -68,7 +102,10 @@ class Workspaces:
         # 在容器里以 root 运行时才改属主；本机跑测试不是 root，文件就归当前用户。
         self._owner = (settings.sandbox_uid, settings.sandbox_gid) if os.geteuid() == 0 else None
         self._max_file_bytes = settings.max_file_mb * 1024 * 1024
-        self._locks: dict[Key, asyncio.Lock] = {}
+        # 拆成两把弱引用锁：_run_locks 只串行化同一工作区的 /run（排队等全局槽时不挡文件读写），
+        # _io_locks 保护真正的文件读写与容器执行期，闲置后随引用释放自动回收。
+        self._run_locks: weakref.WeakValueDictionary[Key, _WorkspaceLock] = weakref.WeakValueDictionary()
+        self._io_locks: weakref.WeakValueDictionary[Key, _WorkspaceLock] = weakref.WeakValueDictionary()
         self._active: dict[Key, asyncio.Event] = {}
         self._slots = asyncio.Semaphore(settings.max_concurrent_runs)
         self._not_ready: str | None = "starting"
@@ -119,9 +156,19 @@ class Workspaces:
 
     # ---- 目录 ----
 
+    @staticmethod
+    def _get_lock(mapping: weakref.WeakValueDictionary[Key, _WorkspaceLock], key: Key) -> _WorkspaceLock:
+        lock = mapping.get(key)
+        if lock is None:
+            lock = _WorkspaceLock()
+            mapping[key] = lock
+        return lock
+
     @asynccontextmanager
-    async def _locked(self, key: Key, wait: float) -> AsyncGenerator[None]:
-        lock = self._locks.setdefault(key, asyncio.Lock())
+    async def _locked(
+        self, mapping: weakref.WeakValueDictionary[Key, _WorkspaceLock], key: Key, wait: float
+    ) -> AsyncGenerator[None]:
+        lock = self._get_lock(mapping, key)
         try:
             async with asyncio.timeout(wait):
                 await lock.acquire()
@@ -174,33 +221,100 @@ class Workspaces:
 
     def _ensure_layout(self, root_fd: int) -> None:
         # uploads 必须是服务自己建的真目录：跑命令时 Docker 按路径挂它，是软链接的话会顺着挂到别处去。
+        created_uploads = False
         try:
-            info = os.stat(UPLOADS_DIR, dir_fd=root_fd, follow_symlinks=False)
+            os.stat(UPLOADS_DIR, dir_fd=root_fd, follow_symlinks=False)
         except FileNotFoundError:
             os.mkdir(UPLOADS_DIR, 0o755, dir_fd=root_fd)
-            os.chmod(UPLOADS_DIR, 0o755, dir_fd=root_fd)
-        else:
-            if not stat.S_ISDIR(info.st_mode) or (self._owner is not None and info.st_uid != 0):
+            created_uploads = True
+
+        try:
+            uploads_fd = os.open(UPLOADS_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        except OSError as exc:
+            if exc.errno in _NOT_A_DIRECTORY:
                 raise ServiceError(
                     409,
                     "workspace_corrupted",
                     "The workspace layout was tampered with; delete the workspace and start over.",
                     counted=False,
-                )
+                ) from None
+            raise
+        try:
+            if created_uploads:
+                os.fchmod(uploads_fd, 0o755)
+            else:
+                info = os.fstat(uploads_fd)
+                if not stat.S_ISDIR(info.st_mode) or (self._owner is not None and info.st_uid != 0):
+                    raise ServiceError(
+                        409,
+                        "workspace_corrupted",
+                        "The workspace layout was tampered with; delete the workspace and start over.",
+                        counted=False,
+                    )
+        finally:
+            os.close(uploads_fd)
+
         # outputs 先建好，省得命令自己建；已经有同名的东西就不管它。
         try:
             os.mkdir(OUTPUTS_DIR, 0o755, dir_fd=root_fd)
         except FileExistsError:
             return
-        os.chmod(OUTPUTS_DIR, 0o755, dir_fd=root_fd)
-        if self._owner is not None:
-            os.chown(OUTPUTS_DIR, *self._owner, dir_fd=root_fd, follow_symlinks=False)
+        outputs_fd = os.open(OUTPUTS_DIR, _DIR_FLAGS, dir_fd=root_fd)
+        try:
+            os.fchmod(outputs_fd, 0o755)
+            if self._owner is not None:
+                os.fchown(outputs_fd, *self._owner)
+        finally:
+            os.close(outputs_fd)
 
     def _scan(self, root_fd: int) -> paths.Usage:
         return paths.scan(root_fd, max_entries=self._settings.workspace_max_entries)
 
     def _over_quota(self, usage: paths.Usage) -> bool:
         return usage.truncated or usage.disk_bytes > self._settings.workspace_limit_mb * 1024 * 1024
+
+    def _check_put_quota(self, root_fd: int, parts: tuple[str, ...], size: int) -> None:
+        usage = self._scan(root_fd)
+        new_entries = 0
+        old_bytes = 0
+        fd = os.dup(root_fd)
+        try:
+            for index, name in enumerate(parts[:-1]):
+                try:
+                    child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    new_entries = len(parts) - index
+                    break
+                except OSError as exc:
+                    if exc.errno in _NOT_A_DIRECTORY:
+                        # 让后续 write_file 按既有契约返回 400 not_a_directory。
+                        return
+                    raise
+                os.close(fd)
+                fd = child
+            else:
+                try:
+                    info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    new_entries = 1
+                else:
+                    if stat.S_ISDIR(info.st_mode):
+                        # 让后续 write_file 按既有契约返回 400 is_a_directory。
+                        return
+                    old_bytes = info.st_blocks * 512
+        finally:
+            os.close(fd)
+
+        limit_bytes = self._settings.workspace_limit_mb * 1024 * 1024
+        projected_bytes = max(0, usage.disk_bytes - old_bytes) + size
+        projected_entries = usage.entries + new_entries
+        if usage.truncated or projected_entries > self._settings.workspace_max_entries or projected_bytes > limit_bytes:
+            raise ServiceError(
+                413,
+                "workspace_over_quota",
+                "The workspace is over its disk or file-count limit; delete files or the workspace first.",
+                counted=False,
+            )
 
     # ---- 文件 ----
 
@@ -212,13 +326,14 @@ class Workspaces:
         def work() -> None:
             root_fd = self._open(key, create=True)
             try:
+                self._check_put_quota(root_fd, parts, len(data))
                 # uploads 里的归 root，命令改不了；别处的归沙箱里的用户，命令可以接着改。
                 owner = None if parts[0] == UPLOADS_DIR else self._owner
                 paths.write_file(root_fd, parts, data, owner=owner)
             finally:
                 os.close(root_fd)
 
-        async with self._locked(key, _FILE_LOCK_WAIT):
+        async with self._locked(self._io_locks, key, _FILE_LOCK_WAIT):
             await asyncio.to_thread(work)
         return {"path": "/".join(parts), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
@@ -232,7 +347,7 @@ class Workspaces:
             finally:
                 os.close(root_fd)
 
-        async with self._locked(key, _FILE_LOCK_WAIT):
+        async with self._locked(self._io_locks, key, _FILE_LOCK_WAIT):
             return await asyncio.to_thread(work)
 
     async def delete_file(self, key: Key, raw_path: str) -> bool:
@@ -245,7 +360,7 @@ class Workspaces:
             finally:
                 os.close(root_fd)
 
-        async with self._locked(key, _FILE_LOCK_WAIT):
+        async with self._locked(self._io_locks, key, _FILE_LOCK_WAIT):
             return await asyncio.to_thread(work)
 
     async def list_files(self, key: Key) -> dict[str, Any]:
@@ -256,7 +371,7 @@ class Workspaces:
             finally:
                 os.close(root_fd)
 
-        async with self._locked(key, _FILE_LOCK_WAIT):
+        async with self._locked(self._io_locks, key, _FILE_LOCK_WAIT):
             usage = await asyncio.to_thread(work)
         return {
             "files": [{"path": entry.path, "size": entry.size} for _, entry in sorted(usage.files.items())],
@@ -265,7 +380,7 @@ class Workspaces:
         }
 
     async def delete_workspace(self, key: Key) -> bool:
-        async with self._locked(key, _FILE_LOCK_WAIT):
+        async with self._locked(self._io_locks, key, _FILE_LOCK_WAIT):
             return await asyncio.to_thread(self._remove, key)
 
     def _remove(self, key: Key) -> bool:
@@ -286,25 +401,56 @@ class Workspaces:
     async def run(self, key: Key, command: str, timeout_seconds: int) -> dict[str, Any]:
         await self._require_ready()
         wait = self._settings.queue_wait_seconds
-        async with self._locked(key, wait):
-            try:
-                async with asyncio.timeout(wait):
-                    await self._slots.acquire()
-            except TimeoutError:
-                raise ServiceError(
-                    503,
-                    "sandbox_busy",
-                    "Other commands are running; retry shortly.",
-                    counted=False,
-                    retry_after=5,
-                ) from None
-            try:
-                return await self._run(key, command, timeout_seconds)
-            finally:
+        deadline = time.monotonic() + wait
+        async with self._locked(self._run_locks, key, wait):
+            had_workspace = await asyncio.to_thread(os.path.lexists, self._directory(key))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ServiceError(
+                        503,
+                        "sandbox_busy",
+                        "Other commands are running; retry shortly.",
+                        counted=False,
+                        retry_after=5,
+                    )
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self._slots.acquire()
+                except TimeoutError:
+                    raise ServiceError(
+                        503,
+                        "sandbox_busy",
+                        "Other commands are running; retry shortly.",
+                        counted=False,
+                        retry_after=5,
+                    ) from None
+                io_lock = self._get_lock(self._io_locks, key)
+                if not io_lock.locked():
+                    await io_lock.acquire()
+                    try:
+                        return await self._run(key, command, timeout_seconds, require_existing=had_workspace)
+                    finally:
+                        io_lock.release()
+                        self._slots.release()
+                # 同工作区有未结束的文件读写时立即释放全局槽，按 FIFO 排进 io_lock；轮到且槽空闲时直接执行。
                 self._slots.release()
+                async with self._locked(self._io_locks, key, max(0.0, deadline - time.monotonic())):
+                    if not self._slots.locked():
+                        await self._slots.acquire()
+                        try:
+                            return await self._run(key, command, timeout_seconds, require_existing=had_workspace)
+                        finally:
+                            self._slots.release()
 
-    async def _run(self, key: Key, command: str, timeout_seconds: int) -> dict[str, Any]:
-        root_fd = await asyncio.to_thread(self._open, key, create=True)
+    async def _run(
+        self, key: Key, command: str, timeout_seconds: int, *, require_existing: bool = False
+    ) -> dict[str, Any]:
+        def open_workspace() -> int:
+            create = not require_existing or os.path.lexists(self._directory(key))
+            return self._open(key, create=create)
+
+        root_fd = await asyncio.to_thread(open_workspace)
         try:
             before = await asyncio.to_thread(self._scan, root_fd)
             if self._over_quota(before):
@@ -413,14 +559,18 @@ class Workspaces:
         cutoff = time.time() - self._settings.retention_days * 86400
         removed = 0
         for key in await asyncio.to_thread(self._stale, cutoff):
-            lock = self._locks.setdefault(key, asyncio.Lock())
-            if lock.locked():
+            run_lock = self._get_lock(self._run_locks, key)
+            if run_lock.locked():
                 continue
-            async with lock:
-                # 排到这里时可能刚被用过，再看一眼。
-                if await asyncio.to_thread(self._is_stale, key, cutoff):
-                    await asyncio.to_thread(self._remove, key)
-                    removed += 1
+            async with run_lock:
+                io_lock = self._get_lock(self._io_locks, key)
+                if io_lock.locked():
+                    continue
+                async with io_lock:
+                    # 排到这里时可能刚被用过，再看一眼。
+                    if await asyncio.to_thread(self._is_stale, key, cutoff):
+                        await asyncio.to_thread(self._remove, key)
+                        removed += 1
         if removed:
             logger.info("sandbox_swept removed=%d", removed)
         return removed

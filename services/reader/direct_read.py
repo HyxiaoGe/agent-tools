@@ -16,6 +16,7 @@ import ipaddress
 import logging
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
@@ -39,6 +40,20 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/129.0 Safari/537.36"
 )
 _DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
+_FAKE_IP_V4 = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT_V6 = ipaddress.ip_network("::/96")
+_SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
+
+
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if not address.is_global or address.is_multicast:
+        return False
+    if isinstance(address, ipaddress.IPv4Address):
+        return address not in _FAKE_IP_V4
+    return address not in _NAT64_WELL_KNOWN and address not in _IPV4_COMPAT_V6 and address not in _SITE_LOCAL_V6
 
 
 @dataclass
@@ -52,6 +67,17 @@ class DirectThin:
     """页面打开了（没跳转出错、2xx、是 HTML），正文提取太短：多半要靠脚本渲染（今日头条文章就是）或是拦截页。"""
 
 
+@dataclass
+class DirectUnsafe:
+    """首跳或跳转目标指向私网/保留地址或携带账密：调用方应直接拒绝，不再把网址转给外部第三方平台。"""
+
+    kind: str
+
+
+last_skip_kind: ContextVar[str | None] = ContextVar("last_skip_kind", default=None)
+preresolved_host: ContextVar[tuple[str, str] | None] = ContextVar("preresolved_host", default=None)
+
+
 class DirectReadSkipped(Exception):
     """直接读取不适用；kind 只用于日志，不含 URL。"""
 
@@ -61,18 +87,28 @@ class DirectReadSkipped(Exception):
 
 
 async def _resolve_public_ip(client: httpx.AsyncClient, host: str) -> str:
+    normalized = host.lower().rstrip(".")
+    cached = preresolved_host.get()
+    if cached is not None:
+        preresolved_host.set(None)
+        if cached[0] == normalized:
+            return cached[1]
+
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
     if literal is not None:
-        if not literal.is_global:
+        if not _is_public_ip(literal):
             raise DirectReadSkipped("private_address")
         return str(literal)
 
+    record_items = list(_DNS_RECORD_TYPES.items())
+    responses = await asyncio.gather(
+        *(client.get(DOH_URL, params={"name": host, "type": record_type}) for record_type, _ in record_items)
+    )
     addresses = []
-    for record_type, type_code in _DNS_RECORD_TYPES.items():
-        response = await client.get(DOH_URL, params={"name": host, "type": record_type})
+    for (_, type_code), response in zip(record_items, responses):
         response.raise_for_status()
         for answer in response.json().get("Answer") or []:
             if isinstance(answer, dict) and answer.get("type") == type_code:
@@ -83,7 +119,7 @@ async def _resolve_public_ip(client: httpx.AsyncClient, host: str) -> str:
     if not addresses:
         raise DirectReadSkipped("dns_unresolved")
     # 任一记录指向非公网就整体放弃，不挑“安全”的那条去连。
-    if not all(address.is_global for address in addresses):
+    if not all(_is_public_ip(address) for address in addresses):
         raise DirectReadSkipped("private_address")
     ipv4 = [address for address in addresses if address.version == 4]
     return str((ipv4 or addresses)[0])
@@ -96,8 +132,8 @@ async def _fetch_html(client: httpx.AsyncClient, url: str) -> tuple[str, bytes]:
         host = parts.hostname
         if parts.scheme not in ("http", "https") or not host:
             raise DirectReadSkipped("unsupported_url")
-        if parts.username or parts.password:
-            raise DirectReadSkipped("unsupported_url")
+        if parts.username is not None or parts.password is not None:
+            raise DirectReadSkipped("url_credentials")
         if parts.port not in (None, 80, 443):
             raise DirectReadSkipped("unsupported_port")
 
@@ -171,13 +207,14 @@ def _extract(html: bytes, url: str) -> DirectPage:
 
 
 async def read_direct(url: str, domain: str) -> DirectPage | DirectThin | None:
-    """成功返回正文；页面打开了但提不出正文返回 DirectThin；不适用或失败返回 None。调用方据此回退。"""
+    """成功返回正文；页面打开了但提不出正文返回 DirectThin；不适用或失败返回 None（原因记在 last_skip_kind）。调用方据此回退。"""
+    last_skip_kind.set(None)
     if not DIRECT_READ_ENABLED:
         return None
     started_at = time.monotonic()
     kind = "request_error"
     try:
-        async with httpx.AsyncClient(timeout=DIRECT_READ_TIMEOUT, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=DIRECT_READ_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             final_url, html = await asyncio.wait_for(
                 _fetch_html(client, url), timeout=DIRECT_READ_TIMEOUT
             )
@@ -191,6 +228,7 @@ async def read_direct(url: str, domain: str) -> DirectPage | DirectThin | None:
         kind = "dns_error"
     except Exception:
         kind = "request_error"
+    last_skip_kind.set(kind)
     logger.warning(
         "reader_direct_skipped domain=%s kind=%s duration_ms=%s",
         domain,

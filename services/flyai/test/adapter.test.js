@@ -921,3 +921,38 @@ test("预订链接放行飞猪短链 router.feizhu.com", () => {
   const payload = providerEnvelope([rawTrain({ item: { jumpUrl: "https://router.feizhu.com/ws/test01" } })]);
   assert.equal(projectProviderResponse(payload, request, "train")[0].booking_url, "https://router.feizhu.com/ws/test01");
 });
+
+test("CLI runner 在进程组响应 SIGTERM 已退出时立即清理定时器而不空等 1 秒", async () => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "flyai-runner-fast-exit-"));
+  const fixturePath = path.join(tempDir, "fixture.mjs");
+  const readyPath = path.join(tempDir, "ready.json");
+  await writeFile(
+    fixturePath,
+    `
+      import { writeFile } from "node:fs/promises";
+      await writeFile(${JSON.stringify(readyPath)}, JSON.stringify({ pid: process.pid }));
+      setInterval(() => {}, 1000);
+    `,
+  );
+  const controller = new AbortController();
+  try {
+    const run = runFlyaiCli({
+      command: "search-flight",
+      argv: [],
+      apiKey: API_KEY,
+      homeDir: tempDir,
+      executablePath: process.execPath,
+      bundlePath: fixturePath,
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    });
+    const rejection = assert.rejects(run, (error) => error.code === "request_aborted");
+    await waitForFile(readyPath, 2_000);
+    const startedAt = Date.now();
+    controller.abort();
+    await rejection;
+    assert.equal(Date.now() - startedAt < 700, true);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -31,8 +32,11 @@ _HOP_BY_HOP = frozenset(
     }
 )
 _MCP_TOOL_NAME_PATTERN = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
-# JSON-RPC 请求体很小，解析上限留足余量；更大的请求不是 MCP 调用。
+# JSON-RPC 请求体很小，解析上限留足余量；超过上限、非 JSON 或非对象的 POST 请求按未知工具计费。
 _MCP_BODY_PARSE_LIMIT = 64 * 1024
+_UNKNOWN_MCP_TOOL = "unknown"
+# 网关解码一次后重新按 RFC 3986 路径安全字符集编码，避免上游二次解码造成路径语义失步。
+_PATH_SAFE_CHARS = "/:@!$&'()*+,;=-._~"
 
 
 def is_mcp_path(path: str) -> bool:
@@ -69,19 +73,25 @@ def consumes_quota(outcome: str) -> bool:
     return outcome not in _NOT_COUNTED_OUTCOMES
 
 
-def mcp_tool_name(path: str, body: bytes) -> str | None:
-    """MCP 的工具调用都打在同一个 /mcp 路径上，从 JSON-RPC 请求体里取出工具名只用于记账，不改转发。"""
-    if not is_mcp_path(path) or not body or len(body) > _MCP_BODY_PARSE_LIMIT:
+def mcp_tool_name(path: str, body: bytes | bytearray, method: str = "POST") -> str | None:
+    """MCP 的工具调用都打在同一个 /mcp 路径上，从 JSON-RPC 请求体里取出工具名只用于记账，不改转发。
+    只有 tools/call（以及超限、非 JSON、非对象的异常 POST 请求体，如 JSON-RPC Batch 数组）才计费；
+    其余可正常解析为 JSON 对象的协议握手、能力探测（如 server/discover）、列表查询、通知及客户端响应均免计费。"""
+    if not is_mcp_path(path) or method.upper() != "POST":
         return None
+    if not body or len(body) > _MCP_BODY_PARSE_LIMIT:
+        return _UNKNOWN_MCP_TOOL
     try:
         message = json.loads(body)
     except ValueError:
-        return None
-    if not isinstance(message, dict) or message.get("method") != "tools/call":
+        return _UNKNOWN_MCP_TOOL
+    if not isinstance(message, dict):
+        return _UNKNOWN_MCP_TOOL
+    if message.get("method") != "tools/call":
         return None
     params = message.get("params")
     name = params.get("name") if isinstance(params, dict) else None
-    return name if isinstance(name, str) and _MCP_TOOL_NAME_PATTERN.fullmatch(name) else None
+    return name if isinstance(name, str) and _MCP_TOOL_NAME_PATTERN.fullmatch(name) else _UNKNOWN_MCP_TOOL
 
 
 # 调用方声明身份用的头只在网关这一层有效，转给上游前统一重写，不能被调用方直接塞给上游。
@@ -142,6 +152,20 @@ def _rewrite_location(service: str, upstream: Upstream, location: str) -> str:
     if location.startswith("/"):
         return f"/{service}{location}"
     return location
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    """兜底确保即使在发送响应头阶段挂起被取消（body_iterator 尚未启动），上游流式连接与记账也必定收尾。"""
+
+    def __init__(self, *args, on_close: Callable[[], object], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
 
 
 def _error(status_code: int, code: str, message: str) -> JSONResponse:
@@ -228,14 +252,19 @@ async def forward(
             duration_ms=int((time.monotonic() - started) * 1000),
         )
 
-    upstream_request = client.build_request(
-        request.method,
-        httpx.URL(path=f"/{path}", query=request.url.query.encode("utf-8")),
-        headers=upstream_request_headers(
-            service, request.headers, caller, request.client.host if request.client else None
-        ),
-        content=body or None,
-    )
+    encoded_path = quote(path, safe=_PATH_SAFE_CHARS)
+    try:
+        upstream_request = client.build_request(
+            request.method,
+            httpx.URL(path=f"/{encoded_path}", query=request.url.query.encode("utf-8")),
+            headers=upstream_request_headers(
+                service, request.headers, caller, request.client.host if request.client else None
+            ),
+            content=body or None,
+        )
+    except httpx.InvalidURL:
+        await finish(400, "rejected")
+        return _error(400, "invalid_path", "Invalid request path.")
     try:
         upstream_response = await client.send(upstream_request, stream=True)
     except httpx.PoolTimeout:
@@ -248,11 +277,25 @@ async def forward(
         await finish(502, "unreachable")
         return _error(502, "upstream_unreachable", f"{service} is unreachable.")
 
+    # 服务声明没调上游时记为 rejected；中途读失败仍按 timeout / unreachable 记。
+    # 只看真正的调用：MCP 握手本来就没调上游（flyai 握手也带这个头），记成 rejected 会在用量报表里算成失败。
+    declared = upstream_response.headers.get(NO_UPSTREAM_CALL_HEADER) == "0"
+    outcome = "rejected" if declared and counts_as_call(service, path, tool) else "ok"
+    settled = False
+
+    async def settle() -> None:
+        nonlocal settled
+        if settled:
+            return
+        settled = True
+        # 调用方收齐响应就断开或响应头发送阶段被取消时，Starlette 会取消整个请求任务；
+        # 收尾和记账要屏蔽取消，保证连接归还池且记账不丢。
+        with anyio.CancelScope(shield=True):
+            await upstream_response.aclose()
+            await finish(upstream_response.status_code, outcome)
+
     async def body_stream():
-        # 服务声明没调上游时记为 rejected；中途读失败仍按 timeout / unreachable 记。
-        # 只看真正的调用：MCP 握手本来就没调上游（flyai 握手也带这个头），记成 rejected 会在用量报表里算成失败。
-        declared = upstream_response.headers.get(NO_UPSTREAM_CALL_HEADER) == "0"
-        outcome = "rejected" if declared and counts_as_call(service, path, tool) else "ok"
+        nonlocal outcome
         try:
             async for chunk in upstream_response.aiter_raw():
                 yield chunk
@@ -263,14 +306,11 @@ async def forward(
             outcome = "unreachable"
             raise
         finally:
-            # 调用方收齐响应就断开时，Starlette 会取消整个请求任务；收尾和记账要屏蔽取消，
-            # 否则还在线程池排队的记账会被直接撤掉，也不会留下任何报错。
-            with anyio.CancelScope(shield=True):
-                await upstream_response.aclose()
-                await finish(upstream_response.status_code, outcome)
+            await settle()
 
-    return StreamingResponse(
+    return _GuardedStreamingResponse(
         body_stream(),
         status_code=upstream_response.status_code,
         headers=downstream_response_headers(service, upstream, upstream_response.headers),
+        on_close=settle,
     )

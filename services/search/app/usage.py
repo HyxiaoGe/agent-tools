@@ -5,6 +5,7 @@ from app.logger import get_logger
 from app.models import ProviderRecordedUsage, ProviderRecordedUsageDay
 
 log = get_logger()
+_USAGE_TTL_SECONDS = 90 * 86400
 
 
 def _utc_now() -> datetime:
@@ -26,10 +27,12 @@ async def record_search_credits(provider: str, credits_used: int | None) -> None
 
     try:
         redis = await get_redis()
-        pipe = redis.pipeline()
-        pipe.incrby(credits_key, credits_used)
-        pipe.incr(requests_key)
-        await pipe.execute()
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.incrby(credits_key, credits_used)
+            pipe.expire(credits_key, _USAGE_TTL_SECONDS)
+            pipe.incr(requests_key)
+            pipe.expire(requests_key, _USAGE_TTL_SECONDS)
+            await pipe.execute()
     except Exception as exc:
         log.warning("usage_record_failed", provider=provider, error=str(exc))
 

@@ -46,6 +46,16 @@ function killProcessGroup(child, signal) {
   }
 }
 
+function isProcessGroupAlive(child) {
+  if (!child.pid) return false;
+  try {
+    process.kill(process.platform === "win32" ? child.pid : -child.pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+}
+
 function captureBounded(stream, maxBytes, onLimit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -140,12 +150,27 @@ export async function runFlyaiCli({
     let failureCode = null;
     let killTimer = null;
     let killPromise = null;
+    let resolveKill = null;
+    const finishKill = () => {
+      if (killTimer !== null) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (resolveKill !== null) {
+        const resolve = resolveKill;
+        resolveKill = null;
+        resolve();
+      }
+    };
     const terminate = (code) => {
       if (failureCode !== null) return;
       failureCode = code;
       killProcessGroup(child, "SIGTERM");
       killPromise = new Promise((resolve) => {
+        resolveKill = resolve;
         killTimer = setTimeout(() => {
+          killTimer = null;
+          resolveKill = null;
           killProcessGroup(child, "SIGKILL");
           resolve();
         }, 1_000);
@@ -172,16 +197,20 @@ export async function runFlyaiCli({
     } catch {
       terminate("provider_error");
       await Promise.allSettled([exitPromise, stdoutPromise, stderrPromise]);
-      if (killPromise) await killPromise;
-      if (killTimer !== null) clearTimeout(killTimer);
+      if (killPromise) {
+        if (!isProcessGroupAlive(child)) finishKill();
+        await killPromise;
+      }
       throw safeError(failureCode ?? "provider_error");
     } finally {
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
     }
 
-    if (killPromise) await killPromise;
-    if (killTimer !== null) clearTimeout(killTimer);
+    if (killPromise) {
+      if (!isProcessGroupAlive(child)) finishKill();
+      await killPromise;
+    }
     if (failureCode !== null) throw safeError(failureCode);
     if (exit.spawnError || exit.code !== 0 || exit.signal !== null) throw safeError("provider_error");
 
