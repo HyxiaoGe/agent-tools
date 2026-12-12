@@ -22,6 +22,7 @@ from typing import Annotated, Literal
 
 import structlog
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from fastmcp.tools import ToolResult
 from mcp.types import ToolAnnotations
 from pydantic import Field, ValidationError
@@ -38,9 +39,9 @@ from src.services.generator import (
     OwnedTarget,
     closest_aspect_ratio,
     handle_generate,
-    tool_aspect_ratios,
 )
 from src.services.image_store import ImageStore
+from src.services.routing import current_policy, get_watcher
 
 logger = structlog.get_logger()
 
@@ -49,12 +50,30 @@ MAX_PROMPT_CHARS = 1000
 MAX_STYLE_CHARS = 60
 MAX_REFERENCE_SUBJECT_CHARS = 80
 
+_active_settings: Settings | None = None
+
+
+class _RoutingRefreshMiddleware(Middleware):
+    """在 tools/list 和 tools/call 前检查 storage/routing.json 是否变更，保证比例枚举即时热更。"""
+
+    async def on_list_tools(self, context, call_next):  # noqa: ANN001, ANN201
+        if _active_settings is not None:
+            current_policy(_active_settings)
+        return await call_next(context)
+
+    async def on_call_tool(self, context, call_next):  # noqa: ANN001, ANN201
+        if _active_settings is not None:
+            current_policy(_active_settings)
+        return await call_next(context)
+
+
 owned_mcp = FastMCP(
     "image-service",
     version=__version__,
     instructions="Use generate_image to create an image, or to edit an image it generated earlier by passing that "
     "image's id as source_image_id. Images are stored by the service; fetch them by id over REST.",
 )
+owned_mcp.add_middleware(_RoutingRefreshMiddleware())
 
 DESCRIPTION = (
     "Generate a new image from a text description, or edit an image generated earlier with this tool. Call it only "
@@ -220,14 +239,13 @@ def _optional(value: str | None) -> str | None:
     return value or None
 
 
-def init_owned_mcp(
+def _register_owned_tool(
+    ratios: tuple[str, ...],
     settings: Settings,
     cache: CacheService,
     store: ImageStore,
     http_client=None,  # noqa: ANN001
 ) -> tuple[str, ...]:
-    """按当前模型配置注册 generate_image（比例的可选值启动时才算得出来）；返回开放的比例。"""
-    ratios = tool_aspect_ratios(settings)
     AspectRatio = Literal[ratios]  # noqa: N806
 
     async def generate_image(
@@ -299,3 +317,21 @@ def init_owned_mcp(
         output_schema=None,
     )(generate_image)
     return ratios
+
+
+def init_owned_mcp(
+    settings: Settings,
+    cache: CacheService,
+    store: ImageStore,
+    http_client=None,  # noqa: ANN001
+) -> tuple[str, ...]:
+    """按当前路由策略注册 generate_image，并监听 routing.json 变更自动热更新比例枚举。"""
+    global _active_settings
+    _active_settings = settings
+    watcher = get_watcher(settings)
+    watcher.set_listener(
+        "owned_mcp",
+        lambda policy: _register_owned_tool(policy.tool_aspect_ratios(), settings, cache, store, http_client),
+    )
+    policy = watcher.current(settings)
+    return _register_owned_tool(policy.tool_aspect_ratios(), settings, cache, store, http_client)

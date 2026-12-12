@@ -105,9 +105,9 @@ REST 和 MCP `generate_image` 都支持可选的 `quality`，由调用方根据�
 
 | 参数 | 初始模型 | 使用场景 |
 |---|---|---|
-| `quality="standard"` | Seedream 5.0 Flash | 日常配图、草稿、普通海报、常规参考图编辑 |
-| `quality="high"` | Seedream 5.0 Pro | 用户明确要求精修成稿、优先质感，并接受更高费用和等待时间 |
-| 不传 `quality` 和 `model` | `DEFAULT_MODEL` | 保持现有默认行为 |
+| `quality="standard"` | `QUALITY_STANDARD_MODEL`（默认 `gemini-nano-banana-3`） | 日常配图、草稿、普通海报、常规参考图编辑 |
+| `quality="high"` | `QUALITY_HIGH_MODEL`（默认 `gemini-nano-banana-3`） | 用户明确要求精修成稿、优先质感 |
+| 不传 `quality` 和 `model` | `DEFAULT_MODEL`（默认 `gemini-nano-banana-3`） | 保持默认行为 |
 
 显式 `model` 优先于 `quality`；Lite 继续通过 `model` 显式选择。`quality` 只决定初始模型，分辨率由 `size` 单独控制。中文、参考图或较长提示词本身不要求 `high`。
 
@@ -127,30 +127,52 @@ python scripts/check_architecture.py                                  # 分层�
 
 架构和代码约定见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、[`docs/CODING_CONVENTIONS.md`](docs/CODING_CONVENTIONS.md)。
 
-## 切换主力 / 备用模型
+## 切换主力 / 备用模型（支持零重启热切换）
 
-调用方不传 `model` 和 `quality` 时用**默认模型**，不传 `fallback_model` 时用**默认备用模型**。显式 `model` 优先于 `quality`，`quality` 优先于默认模型。
+调用方不传 `model` 和 `quality` 时用**默认模型**，传 `quality` 时用对应档位模型，不传 `fallback_model` 时用**默认备用模型链**。显式 `model` 优先于 `quality`，`quality` 优先于默认模型。
 
-| 环境变量 | 当前取值 | 作用 |
+| 环境变量 | 当前默认值 | 作用 |
 |---|---|---|
-| `DEFAULT_MODEL` | `doubao-seedream-5-0-flash` | 默认出图模型 |
-| `DEFAULT_FALLBACK_MODEL` | `gemini-nano-banana-2.1,qwen-image-3.0` | 备用模型候选列表（逗号分隔，按顺序尝试）；留空表示不启用默认备用 |
+| `DEFAULT_MODEL` | `gemini-nano-banana-3` | 默认出图模型 |
+| `QUALITY_STANDARD_MODEL` | `gemini-nano-banana-3` | `quality="standard"` 对应的初始模型 |
+| `QUALITY_HIGH_MODEL` | `gemini-nano-banana-3` | `quality="high"` 对应的初始模型 |
+| `DEFAULT_FALLBACK_MODEL` | `doubao-seedream-5-0-flash,qwen-image-3.0` | 备用模型候选列表（逗号分隔，按顺序尝试）；留空表示不启用默认备用 |
+| `ROUTING_FILE` | 留空（默认 `storage/routing.json`） | 运行期热切换覆盖文件路径 |
 
-切换步骤（不需要改代码）：
+### 方式一：通过 `storage/routing.json` 零重启热切换（推荐）
+
+`./storage` 已作为持久化卷挂载进容器，创建或修改 `services/image/storage/routing.json` 即可**在下一次请求时自动热加载生效**（无需重启容器、在途请求不断连、发新版本不丢失，且 `/v2/mcp` 的比例枚举会自动同步刷新；若 JSON 格式或模型名填错，服务会记一条 `routing_reload_rejected` 日志并继续沿用上一版合法配置，不会中断服务）：
+
+```json
+{
+  "default_model": "gemini-nano-banana-3",
+  "quality_models": {
+    "standard": "gemini-nano-banana-3",
+    "high": "gemini-nano-banana-3"
+  },
+  "fallback_models": ["doubao-seedream-5-0-flash", "qwen-image-3.0"],
+  "provider_daily_limits": {
+    "google": 100,
+    "volcano": 100,
+    "alibaba": 50,
+    "tavily": 100
+  },
+  "extra_models": {}
+}
+```
+
+- 未填写的字段自动继承 `.env` 基线；删除 `storage/routing.json` 即可回退至 `.env` 配置。
+- 新模型上线尝鲜时，无需改代码发版，直接在 `extra_models` 中声明模型 ID 与上游（`"Google"` / `"Volcano"` / `"Alibaba"`）即可立即用于主备路由或显式 `model` 调用。
+- `GET /v1/models` 返回中的 `routing` 字段可随时查看当前生效的路由快照及来源（`settings` 或 `file`）。
+
+### 方式二：修改 `.env` 基线并重建容器
 
 ```bash
 ssh dev
 cd ~/project/agent-tools/services/image
-vi .env                       # 修改 DEFAULT_MODEL / DEFAULT_FALLBACK_MODEL
+vi .env                       # 修改 DEFAULT_MODEL / QUALITY_*_MODEL / DEFAULT_FALLBACK_MODEL
 docker compose up -d --force-recreate   # 重新创建容器才会加载新的 .env；单纯 restart 不会
 curl -s localhost:8090/v1/health
-```
-
-例如使用 Flash 当主力、Gemini 和 Qwen 当备用（默认配置）：
-
-```
-DEFAULT_MODEL=doubao-seedream-5-0-flash
-DEFAULT_FALLBACK_MODEL=gemini-nano-banana-2.1,qwen-image-3.0
 ```
 
 说明：
@@ -171,8 +193,8 @@ DEFAULT_FALLBACK_MODEL=gemini-nano-banana-2.1,qwen-image-3.0
 
 | 上游 | 计哪些调用 | 默认上限 |
 |---|---|---:|
+| `google` | Gemini（经 LiteLLM） | 100 |
 | `volcano` | Seedream（方舟） | 100 |
-| `google` | Gemini（经 LiteLLM） | 50 |
 | `alibaba` | Qwen-Image（百炼） | 50 |
 | `tavily` | `reference_subject` 自动找参考图的搜索 | 100 |
 
@@ -207,7 +229,8 @@ HTTP 断连会通过原始 ASGI 请求的共享状态传给生成任务，包括
 
 | 模型 ID | 上游 | 说明 |
 |---|---|---|
-| `gemini-nano-banana-2.1` | Gemini | 默认第一备用；支持网页 + 图片搜索 |
+| `gemini-nano-banana-3` | Gemini | 默认主力及 `standard` / `high` 默认模型；支持网页 + 图片搜索 |
+| `gemini-nano-banana-2.1` | Gemini | Nano Banana 2.1；支持网页 + 图片搜索 |
 | `gemini-3.1-flash-image` | Gemini | Nano Banana 2 稳定版；支持网页 + 图片搜索 |
 | `gemini-3-pro-image` | Gemini | Nano Banana Pro 稳定版；只支持网页搜索 |
 | `doubao-seedream-5-0-pro` | 火山方舟 `doubao-seedream-5-0-pro-260628` | 画质优先，按需选择；输出分辨率影响计费档位 |

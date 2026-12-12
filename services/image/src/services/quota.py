@@ -22,7 +22,8 @@ import anyio
 import httpx
 import structlog
 
-from src.config import PROVIDER_NAMES, QUOTA_PROVIDERS, SUPPORTED_MODELS, Settings
+from src.config import PROVIDER_NAMES, QUOTA_PROVIDERS, SUPPORTED_MODELS, ModelInfo, Settings
+from src.services.routing import current_policy
 
 logger = structlog.get_logger()
 PREFIX = "quota:image:v1:"
@@ -43,8 +44,9 @@ class QuotaUnavailable(Exception):
     pass
 
 
-def provider_for_model(model: str) -> str:
-    return PROVIDER_NAMES[SUPPORTED_MODELS[model].provider]
+def provider_for_model(model: str, models: dict[str, ModelInfo] | None = None) -> str:
+    catalog = models if models is not None else SUPPORTED_MODELS
+    return PROVIDER_NAMES[catalog[model].provider]
 
 
 def beijing_today(now: datetime | None = None) -> date:
@@ -61,9 +63,10 @@ def _key(provider: str, kind: str, day: date) -> str:
     return f"{PREFIX}{provider}:{kind}:{day.isoformat()}"
 
 
-async def reserve(redis, settings: Settings, provider: str) -> None:
+async def reserve(redis, settings: Settings, provider: str, limits: dict[str, int] | None = None) -> None:
     """占一个名额；超额抛 QuotaExceeded，Redis 出错抛 QuotaUnavailable。未设上限的上游也计数，只是不拦。"""
-    limit = settings.daily_limits().get(provider)
+    effective_limits = limits if limits is not None else current_policy(settings).daily_limits
+    limit = effective_limits.get(provider)
     day = beijing_today()
     calls_key, rejected_key = _key(provider, "calls", day), _key(provider, "rejected", day)
     rejected = 0
@@ -103,9 +106,9 @@ async def reserve(redis, settings: Settings, provider: str) -> None:
         )
 
 
-async def daily_summary(redis, settings: Settings, day: date) -> dict:
+async def daily_summary(redis, settings: Settings, day: date, limits: dict[str, int] | None = None) -> dict:
     """某天各上游的调用 / 被拦次数，供网关日报读取；只含计数，不含产品或用户。"""
-    limits = settings.daily_limits()
+    limits = limits if limits is not None else current_policy(settings).daily_limits
     providers = list(QUOTA_PROVIDERS)
     keys = [_key(p, kind, day) for p in providers for kind in ("calls", "rejected")]
     try:

@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
-from src.config import SUPPORTED_MODELS
-from src.models.response import ModelInfoResponse, ModelsListResponse
+from src.models.response import ModelInfoResponse, ModelsListResponse, RoutingSnapshotResponse
+from src.services.routing import current_policy
 
 router = APIRouter()
 
 
 @router.get("/models", response_model=ModelsListResponse)
-async def list_models() -> ModelsListResponse:
+async def list_models(request: Request) -> ModelsListResponse:
+    policy = current_policy(request.app.state.settings)
     models = [
         ModelInfoResponse(
             id=m.id,
@@ -19,6 +20,6 @@ async def list_models() -> ModelsListResponse:
             grounding=m.grounding,
             search_types=list(m.search_types),
         )
-        for m in SUPPORTED_MODELS.values()
+        for m in policy.models.values()
     ]
-    return ModelsListResponse(models=models)
+    return ModelsListResponse(models=models, routing=RoutingSnapshotResponse(**policy.snapshot()))

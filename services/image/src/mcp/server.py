@@ -12,6 +12,7 @@ from src.models.errors import ERROR_SPECS, ErrorCode, validation_error_fields
 from src.models.request import GenerateRequest, ImageQuality
 from src.services.cache import CacheService
 from src.services.generator import GenerationError, handle_generate
+from src.services.routing import current_policy
 
 logger = structlog.get_logger()
 
@@ -20,8 +21,8 @@ mcp = FastMCP(
     version=__version__,
     instructions="Use generate_image to create images or edit existing images with reference_images and edit "
     "instructions. For another edit, pass the previous image_url as a reference. quality=standard selects "
-    "Seedream Flash; quality=high selects Pro; an explicit model takes priority. See the tool description "
-    "for Seedream coordinate editing and supported input limits.",
+    "the configured standard model; quality=high selects the high-quality tier; an explicit model takes priority. "
+    "See the tool description for coordinate editing and supported input limits.",
 )
 
 # These will be set during app startup
@@ -144,14 +145,14 @@ async def generate_image(
             real product), search_failed, or skipped (no free reference slot).
         no_cache: Set true to regenerate: skip the cached image for identical
             parameters and produce a new one (it then replaces the cache entry).
-        quality: Model preference: 'standard' selects Seedream 5.0 Flash for
-            everyday images, drafts and routine edits; 'high' selects Seedream
-            5.0 Pro when the user prioritizes polished final images and accepts
-            higher cost and latency. Omit both model and quality to use the
-            service default. Explicit model takes priority. Resolution is set
+        quality: Model preference: 'standard' selects the service's standard-tier
+            model for everyday images, drafts and routine edits; 'high' selects
+            the high-quality tier when the user prioritizes polished final images
+            and accepts higher cost and latency. Omit both model and quality to
+            use the service default. Explicit model takes priority. Resolution is set
             separately with size. Text or reference images alone do not require
             high. Existing fallback rules apply; the result reports the actual
-            model. Lite remains available through an explicit model ID.
+            model. Specific models remain available through an explicit model ID.
 
     On failure the text starts with "Error generating image [<code>]:" and the
     structured content is {"ok": false, "error": {"code", "message", "retryable", ...}}.
@@ -253,8 +254,9 @@ async def list_models() -> str | ToolResult:
         caller = None
     if caller is None:
         return _error_result(ErrorCode.UNAUTHORIZED)
+    catalog = current_policy(_settings).models.values() if _settings is not None else SUPPORTED_MODELS.values()
     lines = ["Available models:", ""]
-    for i, model_info in enumerate(SUPPORTED_MODELS.values(), 1):
+    for i, model_info in enumerate(catalog, 1):
         ratios = ", ".join(model_info.aspect_ratios) if model_info.aspect_ratios else "continuous W:H"
         if model_info.endpoint_type == "images":
             ratios = "1:16 to 16:1"

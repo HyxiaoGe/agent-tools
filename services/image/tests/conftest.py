@@ -93,6 +93,8 @@ def settings(tmp_storage: Path, monkeypatch) -> Settings:
         storage_dir=str(tmp_storage),
         static_url_prefix="/static/images",
         default_model="gemini-3-pro-image-preview",
+        quality_standard_model="doubao-seedream-5-0-flash",
+        quality_high_model="doubao-seedream-5-0-pro",
         default_fallback_model=None,  # tests opt in to fallback explicitly
         products={
             "test": ProductConfig(

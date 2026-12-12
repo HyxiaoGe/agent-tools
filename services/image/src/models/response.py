@@ -66,8 +66,17 @@ class ModelInfoResponse(BaseModel):
     search_types: list[str] = []  # what grounding searches with this model: "web", "image"
 
 
+class RoutingSnapshotResponse(BaseModel):
+    source: str
+    default_model: str
+    quality_models: dict[str, str]
+    fallback_models: list[str]
+    provider_daily_limits: dict[str, int]
+
+
 class ModelsListResponse(BaseModel):
     models: list[ModelInfoResponse]
+    routing: RoutingSnapshotResponse | None = None
 
 
 class HealthCheck(BaseModel):
