@@ -134,12 +134,15 @@ def test_settings_empty_fallback_disables(monkeypatch):
 
 def test_settings_defaults():
     s = Settings(_env_file=None)
-    assert s.default_model == "doubao-seedream-5-0-flash"
-    assert s.default_fallback_models == ("gemini-nano-banana-2.1", "qwen-image-3.0")
+    assert s.default_model == "gemini-nano-banana-3"
+    assert s.quality_standard_model == "gemini-nano-banana-3"
+    assert s.quality_high_model == "gemini-nano-banana-3"
+    assert s.default_fallback_models == ("doubao-seedream-5-0-flash", "qwen-image-3.0")
+    assert s.daily_limits() == {"google": 100, "volcano": 100, "alibaba": 50, "tavily": 100}
 
 
 def test_existing_primary_can_inherit_new_default_chain():
-    s = Settings(_env_file=None, default_model="gemini-nano-banana-2.1")
+    s = Settings(_env_file=None, default_model="doubao-seedream-5-0-flash")
     assert s.default_fallback_models == ("qwen-image-3.0",)
 
 

@@ -16,8 +16,8 @@ class GenerateRequest(BaseModel):
     model: str | None = Field(None, description="Image model ID; see GET /v1/models. Overrides quality when set.")
     quality: ImageQuality | None = Field(
         None,
-        description="Model preference: standard selects Seedream 5.0 Flash for everyday images and edits; "
-        "high selects Seedream 5.0 Pro for polished final images, with higher cost and latency. "
+        description="Model preference: standard selects the configured standard-tier model for everyday images "
+        "and edits; high selects the configured high-quality model for polished final images. "
         "Omit both model and quality to use the service default. Explicit model takes priority. "
         "Resolution is controlled separately by size; text or reference images alone do not require high. "
         "Fallback rules still apply; model in the response reports the actual producer.",

@@ -53,11 +53,15 @@ ATTEMPT_FIELDS = frozenset(
         "upstream_request_id",
         "duration_ms",
         "estimated_cost_cny",
+        "estimated_cost_usd",
         "price_version",
         "output_size",
         "input_images",
         "generated_images",
+        "prompt_tokens",
         "output_tokens",
+        "image_tokens",
+        "reasoning_tokens",
         "total_tokens",
     }
 )
@@ -196,6 +200,10 @@ class UsageStore:
             (Decimal(r["estimated_cost_cny"]) for r in upstream if r.get("estimated_cost_cny") is not None),
             Decimal("0"),
         )
+        cost_usd = sum(
+            (Decimal(r["estimated_cost_usd"]) for r in upstream if r.get("estimated_cost_usd") is not None),
+            Decimal("0"),
+        )
         groups = {}
         for record in records:
             group = groups.setdefault(
@@ -221,6 +229,7 @@ class UsageStore:
             "unpriced_response_attempts": unpriced,
             "estimate_complete": not uncertain and not unpriced,
             "estimated_cost_cny": format(cost, ".2f"),
+            "estimated_cost_usd": format(cost_usd, ".4f"),
             "cost_kind": "list_price_estimate",
             "breakdown": [{"scene": scene, "model": model, **counts} for (scene, model), counts in groups.items()],
         }
@@ -274,4 +283,104 @@ def ark_estimate(payload: dict, response: dict) -> dict:
         "input_images": inputs,
         "generated_images": len(images),
         "output_size": images[0].get("size") or payload.get("size"),
+    }
+
+
+USD_TO_CNY = Decimal("7.20")
+MILLION = Decimal("1000000")
+
+# (input $/1M, text_or_reasoning $/1M, image_output $/1M, default_image_tokens_1k)
+_GEMINI_RATES: tuple[tuple[tuple[str, ...], Decimal, Decimal, Decimal, int], ...] = (
+    (("gemini-nano-banana-3",), Decimal("1.50"), Decimal("7.50"), Decimal("30.00"), 1120),
+    (("gemini-3-pro-image", "nano-banana-pro"), Decimal("2.00"), Decimal("12.00"), Decimal("120.00"), 1120),
+    (("gemini-nano-banana-2.1", "gemini-3.1-flash-image"), Decimal("0.50"), Decimal("3.00"), Decimal("60.00"), 1120),
+    (("gemini-2.5-flash-image",), Decimal("0.30"), Decimal("2.50"), Decimal("30.00"), 1290),
+)
+
+
+def _has_gemini_image(response: dict) -> bool:
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return False
+    msg = choices[0].get("message")
+    images = msg.get("images") if isinstance(msg, dict) else None
+    if not isinstance(images, list):
+        return False
+    return any(
+        isinstance(img, dict) and str(img.get("image_url", {}).get("url", "")).startswith("data:") for img in images
+    )
+
+
+def gemini_estimate(model: str, response: dict) -> dict:
+    """按 Gemini API 官方 token 单价估算（LiteLLM 返回 image_tokens / reasoning_tokens 时按实计，否则按 1K 单张默认 token 计）。"""
+    if not _has_gemini_image(response):
+        return {}
+    in_rate, text_rate, img_rate, default_img_tokens = Decimal("1.50"), Decimal("7.50"), Decimal("30.00"), 1120
+    for prefixes, ir, tr, imr, dtok in _GEMINI_RATES:
+        if any(model.startswith(p) for p in prefixes):
+            in_rate, text_rate, img_rate, default_img_tokens = ir, tr, imr, dtok
+            break
+
+    usage = response.get("usage")
+    token_fields: dict[str, int] = {}
+    if isinstance(usage, dict):
+        prompt_tokens = usage.get("prompt_tokens") if type(usage.get("prompt_tokens")) is int else 0
+        comp_tokens = usage.get("completion_tokens") if type(usage.get("completion_tokens")) is int else 0
+        total_tokens = usage.get("total_tokens") if type(usage.get("total_tokens")) is int else 0
+        details = usage.get("completion_tokens_details")
+        if isinstance(details, dict):
+            img_tokens = details.get("image_tokens") if type(details.get("image_tokens")) is int else 0
+            reason_tokens = details.get("reasoning_tokens") if type(details.get("reasoning_tokens")) is int else 0
+            text_tokens = details.get("text_tokens") if type(details.get("text_tokens")) is int else 0
+        else:
+            img_tokens, reason_tokens, text_tokens = 0, 0, 0
+        effective_img_tokens = img_tokens or default_img_tokens
+        effective_text_tokens = (reason_tokens + text_tokens) or max(0, comp_tokens - effective_img_tokens)
+        usd = (
+            Decimal(prompt_tokens) * in_rate
+            + Decimal(effective_text_tokens) * text_rate
+            + Decimal(effective_img_tokens) * img_rate
+        ) / MILLION
+        for k, v in (
+            ("prompt_tokens", prompt_tokens),
+            ("output_tokens", comp_tokens),
+            ("image_tokens", img_tokens),
+            ("reasoning_tokens", reason_tokens),
+            ("total_tokens", total_tokens),
+        ):
+            if v:
+                token_fields[k] = v
+    else:
+        usd = Decimal(default_img_tokens) * img_rate / MILLION
+
+    cny = (usd * USD_TO_CNY).quantize(Decimal("0.0001"))
+    return {
+        "estimated_cost_usd": format(usd.quantize(Decimal("0.000001")), "f"),
+        "estimated_cost_cny": format(cny, "f"),
+        "price_version": "gemini-2026-12-12",
+        "generated_images": 1,
+        **token_fields,
+    }
+
+
+def qwen_estimate(payload: dict, response: dict) -> dict:
+    """估算百炼 Qwen-Image 1K 同步出图价格。"""
+    try:
+        content = response["output"]["choices"][0]["message"]["content"]
+        has_image = any(isinstance(part, dict) and part.get("image") for part in content)
+    except (KeyError, IndexError, TypeError):
+        has_image = False
+    if not has_image:
+        return {}
+    model = str(payload.get("model", ""))
+    if model == "qwen-image-3.0-pro":
+        price = Decimal("0.25")
+    elif model == "qwen-image-3.0":
+        price = Decimal("0.15")
+    else:
+        return {}
+    return {
+        "estimated_cost_cny": str(price),
+        "price_version": "dashscope-2026-12-12",
+        "generated_images": 1,
     }

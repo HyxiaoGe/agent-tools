@@ -5,7 +5,9 @@ AI image generation middleware. Wraps Google Gemini, Volcengine Seedream and Ali
 ## Architecture
 
 - `src/api/` -- REST endpoints (generate, models, health)
-- `src/services/` -- business logic (generator, cache, metrics, references, reference_search)
+- `src/services/` -- orchestration (generator, routing, cache, quota, metrics, references, reference_search)
+- `src/services/providers/` -- provider adapters (`gemini.py`, `ark.py`, `dashscope.py`, `common.py`)
+- `src/services/routing.py` -- unified `RoutingPolicy` + zero-restart `storage/routing.json` mtime hot-reload
 - `src/middleware/` -- auth (product service key)
 - `src/models/` -- Pydantic request/response schemas
 - `src/mcp/` -- FastMCP tool servers: `/mcp` (generate_image, list_models; legacy contract, public static URLs) and `/v2/mcp` (`owned.py`: generate_image for products, images stored per product, id only)
@@ -34,7 +36,7 @@ python scripts/check_architecture.py                                 # layer dep
 
 ## Config
 
-Env vars loaded from `.env` (see `.env.example`). Key settings: `LITELLM_BASE_URL`, `LITELLM_API_KEY`, `REDIS_URL`, `DEFAULT_MODEL`, `DEFAULT_FALLBACK_MODEL` (switching: see README), `PRODUCTS` (required product-key mapping), `SERVICE_BASE_URL`, `TAVILY_API_KEYS` (reference_subject search; see README).
+Env vars loaded from `.env` (see `.env.example`), with optional zero-restart hot-switching via `storage/routing.json` (`ROUTING_FILE`). Key settings: `LITELLM_BASE_URL`, `LITELLM_API_KEY`, `REDIS_URL`, `DEFAULT_MODEL`, `QUALITY_STANDARD_MODEL`, `QUALITY_HIGH_MODEL`, `DEFAULT_FALLBACK_MODEL`, `PROVIDER_DAILY_LIMITS`, `PRODUCTS` (required product-key mapping), `SERVICE_BASE_URL`, `TAVILY_API_KEYS`.
 
 ## Docs index
 
