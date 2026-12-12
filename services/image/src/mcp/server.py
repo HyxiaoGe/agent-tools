@@ -12,6 +12,7 @@ from src.models.errors import ERROR_SPECS, ErrorCode, validation_error_fields
 from src.models.request import GenerateRequest, ImageQuality
 from src.services.cache import CacheService
 from src.services.generator import GenerationError, handle_generate
+from src.services.prompt_store import clean_text, load_mcp_legacy_prompts
 from src.services.routing import current_policy
 
 logger = structlog.get_logger()
@@ -19,10 +20,7 @@ logger = structlog.get_logger()
 mcp = FastMCP(
     "image-service",
     version=__version__,
-    instructions="Use generate_image to create images or edit existing images with reference_images and edit "
-    "instructions. For another edit, pass the previous image_url as a reference. quality=standard selects "
-    "the configured standard model; quality=high selects the high-quality tier; an explicit model takes priority. "
-    "See the tool description for coordinate editing and supported input limits.",
+    instructions=clean_text(load_mcp_legacy_prompts(None).server.instructions),
 )
 
 # These will be set during app startup
@@ -36,6 +34,7 @@ def init_mcp(settings: Settings, cache: CacheService, http_client=None) -> None:
     _settings = settings
     _cache = cache
     _http_client = http_client
+    mcp.instructions = clean_text(load_mcp_legacy_prompts(settings).server.instructions)
 
 
 def request_context():  # noqa: ANN201

@@ -7,6 +7,8 @@ AI image generation middleware. Wraps Google Gemini, Volcengine Seedream and Ali
 - `src/api/` -- REST endpoints (generate, models, health)
 - `src/services/` -- orchestration (generator, routing, cache, quota, metrics, references, reference_search)
 - `src/services/providers/` -- provider adapters (`gemini.py`, `ark.py`, `dashscope.py`, `common.py`)
+- `src/prompts/` -- built-in TOML prompts (`mcp_v2.toml`, `mcp_legacy.toml`, `reference_judge.toml`, and `models/{gemini,gemini-nano-banana-3,seedream,qwen}.toml`)
+- `src/services/prompt_store.py` -- layered TOML loader (provider family base → model override → `storage/prompts/` mtime hot-override → eval `custom_toml`)
 - `src/services/routing.py` -- unified `RoutingPolicy` + zero-restart `storage/routing.json` mtime hot-reload
 - `src/middleware/` -- auth (product service key)
 - `src/models/` -- Pydantic request/response schemas

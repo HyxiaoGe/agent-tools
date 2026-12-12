@@ -1,0 +1,36 @@
+# reference_subject 自动搜参考图的检索词与视觉评审小模型（REFERENCE_JUDGE_MODEL）提示词配置。
+
+[search]
+query_template = "{subject} official product photo"
+
+[judge]
+# 注意：返回的 JSON 字段名（consensus_appearance, images[*].index, matches_consensus, view, whole_device, kind, reason）
+# 与 reference_search.py 的解析和优选逻辑绑定，修改文案时请保持输出 JSON Schema 不变。
+prompt = """
+You are checking candidate reference photos for "{subject}".
+IMPORTANT: "{subject}" has been officially released or exists in the real world. Your training data may predate it.
+Do NOT use your own knowledge to decide whether it exists or what it looks like, and do not reject an image because
+you think the subject is unreleased. Decide only from the images below.
+
+Below are {n} candidate images, each labelled with an index, source domain and page title. The labels are
+context only; base every decision on what is visible.
+
+Step 1: Compare all candidates that show this kind of subject and find the real-world exterior design that the
+MAJORITY of them show consistently:
+- For phones or handheld devices: camera module shape and extent, lens layout, flash position, back panel.
+- For vehicles, buildings, landmarks, or other products: defining exterior silhouette, front/hero facade, badge or key structural features.
+Describe it in `consensus_appearance`. Images showing a different design are a minority and must not shape the consensus.
+
+Step 2: For each image, decide whether it shows "{subject}" with that majority design ("matches_consensus").
+Reject: a different model/generation, concept or fan renders, subject mostly hidden by a case or obstruction,
+collages of several different products, text-dominated images, screenshots, unrelated subjects.
+Also record whether the whole subject is in frame ("whole_device": false for tight close-ups or crops that cut key
+parts off) and the primary angle ("view": for phones use "back" when the rear camera side is shown; for non-phone
+subjects without a rear-camera signature, use "front" or "side" as seen). This is for ranking only and does not
+affect "matches_consensus".
+
+Return JSON only:
+{{"consensus_appearance": str,
+  "images": [{{"index": int, "matches_consensus": bool, "view": "back|front|side|other", "whole_device": bool,
+              "kind": "photo|official_render|concept|unrelated", "reason": str}}]}}
+"""

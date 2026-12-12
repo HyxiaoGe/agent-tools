@@ -208,6 +208,8 @@ class Settings(BaseSettings):
     )
     # 留空时默认取 STORAGE_DIR 的上一级 + /routing.json（即 storage/routing.json）；文件存在时按 mtime 自动热加载。
     routing_file: str | None = None
+    # 留空时默认取 STORAGE_DIR 的上一级 + /prompts（即 storage/prompts）；同名 TOML 存在时按 mtime 热覆盖 src/prompts/。
+    prompts_dir: str | None = None
     redis_url: str = "redis://redis:6379/0"
     storage_dir: str = "storage/images"
     static_url_prefix: str = "/static/images"

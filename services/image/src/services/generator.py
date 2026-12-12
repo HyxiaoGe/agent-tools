@@ -31,6 +31,7 @@ from src.services.metrics import (
     GENERATION_ERRORS,
     REQUEST_COUNT,
 )
+from src.services.prompt_store import load_model_prompt
 from src.services.providers import (
     ARK_MAX_RATIO,
     ARK_PRO_LOW_PRICE_PIXELS,
@@ -439,6 +440,15 @@ def _fallback_reserve(fallbacks: list[str], settings: Settings) -> float:
     return max(settings.fallback_reserve_seconds, model_timeout(fallbacks[0], settings))
 
 
+@dataclass(frozen=True)
+class PromptRenderContext:
+    """单次请求的提示词渲染上下文：在真正调用某个模型时再按该模型的 TOML 模板组装报文，主备回退互不串味。"""
+
+    is_edit: bool = False
+    has_found_references: bool = False
+    subject_start_index: int = 1
+
+
 async def _call_model(
     request: GenerateRequest,
     model: str,
@@ -447,6 +457,7 @@ async def _call_model(
     http_client: httpx.AsyncClient | None,
     references: list[ReferenceImage],
     *,
+    prompt_ctx: PromptRenderContext = PromptRenderContext(),
     reserve_seconds: float = 0,
 ) -> tuple[bytes, str]:
     """One upstream generation with ``model``; counts per-model duration and errors."""
@@ -471,7 +482,7 @@ async def _call_model(
         await _reserve_quota(model, policy, settings)
         try:
             with GENERATION_DURATION.labels(model=model).time(), anyio.fail_after(timeout):
-                return await _invoke_model(request, model, policy, settings, http_client, references)
+                return await _invoke_model(request, model, policy, settings, http_client, references, prompt_ctx)
         except TimeoutError:
             raise GenerationError(
                 ErrorCode.UPSTREAM_TIMEOUT,
@@ -516,19 +527,29 @@ async def _invoke_model(
     settings: Settings,
     http_client: httpx.AsyncClient | None,
     references: list[ReferenceImage],
+    prompt_ctx: PromptRenderContext = PromptRenderContext(),
 ) -> tuple[bytes, str]:
     info = policy.models[model]
+    prompt_cfg = load_model_prompt(model, info.provider, settings)
+    rendered_prompt = prompt_cfg.render(
+        request.prompt,
+        style=request.style,
+        is_edit=prompt_ctx.is_edit,
+        reference_subject=request.reference_subject,
+        has_found_references=prompt_ctx.has_found_references,
+        subject_start_index=prompt_ctx.subject_start_index,
+    )
     kwargs = dict(
-        prompt=request.prompt,
+        prompt=rendered_prompt,
         model=model,
         settings=settings,
-        style=request.style,
+        style=None,
         http_client=http_client,
         aspect_ratio=request.aspect_ratio,
         reference_images=references,
     )
     if info.endpoint_type == "dashscope":
-        return await call_qwen_images(**kwargs, size=request.size)
+        return await call_qwen_images(**kwargs, size=request.size, prompt_extend=prompt_cfg.parameters.prompt_extend)
     if info.endpoint_type == "images":
         return await call_seedream_images(
             **kwargs, size=request.size, model_info=info, timeout_seconds=model_timeout(model, settings)
@@ -604,6 +625,7 @@ async def _generate_with_fallback(
     settings: Settings,
     http_client: httpx.AsyncClient | None,
     references: list[ReferenceImage],
+    prompt_ctx: PromptRenderContext = PromptRenderContext(),
 ) -> tuple[bytes, str, str]:
     try:
         image_bytes, fmt = await _call_model(
@@ -613,6 +635,7 @@ async def _generate_with_fallback(
             settings,
             http_client,
             references,
+            prompt_ctx=prompt_ctx,
             reserve_seconds=_fallback_reserve(fallbacks, settings),
         )
         return image_bytes, fmt, model
@@ -637,7 +660,9 @@ async def _generate_with_fallback(
                 )
         logger.info("fallback_started", from_model=previous, to_model=fallback, reason=tried[-1]["code"])
         try:
-            image_bytes, fmt = await _call_model(request, fallback, policy, settings, http_client, references)
+            image_bytes, fmt = await _call_model(
+                request, fallback, policy, settings, http_client, references, prompt_ctx=prompt_ctx
+            )
         except GenerationError as e:
             FALLBACKS.labels(from_model=model, to_model=fallback, outcome="error").inc()
             tried.append({"model": fallback, "code": e.code.value})
@@ -777,16 +802,17 @@ async def _generate(
     try:
         _log_fields.get()["stage"] = "references"
         references = await _load_references(request, settings, http_client)
-        if owned is not None and owned.source is not None and owned.source_data is not None:
+        is_edit = bool(owned is not None and owned.source is not None and owned.source_data is not None)
+        if is_edit:
+            assert owned is not None and owned.source is not None and owned.source_data is not None
             references = [ReferenceImage(owned.source.mime_type, owned.source_data), *references]
+        subject_start_index = len(references) + 1
         outcome = await _find_references(request, len(references), settings, cache, http_client)
         reference_urls = list(request.reference_images or [])
         reference_search = None
-        upstream_request = request
+        has_found_refs = bool(outcome is not None and outcome.images)
         if outcome is not None:
             if outcome.images:
-                hint = REFERENCE_HINT.format(subject=request.reference_subject)
-                upstream_request = request.model_copy(update={"prompt": f"{request.prompt.rstrip()}\n{hint}"})
                 _log_fields.get()["reference_hint_added"] = True
             references += outcome.images
             reference_urls += outcome.urls
@@ -796,8 +822,13 @@ async def _generate(
                 candidates=outcome.candidates,
                 accepted=outcome.accepted,
             )
+        prompt_ctx = PromptRenderContext(
+            is_edit=is_edit,
+            has_found_references=has_found_refs,
+            subject_start_index=subject_start_index,
+        )
         image_bytes, fmt, actual_model = await _generate_with_fallback(
-            upstream_request, model, fallbacks, policy, settings, http_client, references
+            request, model, fallbacks, policy, settings, http_client, references, prompt_ctx=prompt_ctx
         )
 
         budget = current_budget()

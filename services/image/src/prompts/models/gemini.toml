@@ -1,0 +1,17 @@
+# Google Gemini 生图模型家族基线提示词配置（gemini-* / nano-banana-* 默认继承此文件）。
+# 特定模型可在 models/<model_id>.toml 中仅覆盖差异字段。
+
+[prompt]
+prefix = ""
+suffix = ""
+# 传入 style 时的拼接方式（保留 {prompt} 与 {style} 占位符）
+style_template = "{prompt}, style: {style}"
+edit_apply_style = true
+# 改图（带 source_image_id）时的指令包装模板
+edit_template = "{prompt}"
+
+[references]
+# 仅附带 reference_subject 搜到的真实参考图时追加的说明
+single_hint = "参考图是 {subject} 的真实照片，外观以它为准。"
+# 同时存在改图底图（第 1 张）与搜到的真实参考图（第 {subject_index} 张）时追加的说明
+with_edit_source_hint = "第 1 张附图是要修改的原图，未提及的部分保持不变；第 {subject_index} 张附图是 {subject} 的真实参考照片，外观细节以它为准。"

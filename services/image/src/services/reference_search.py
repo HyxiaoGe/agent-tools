@@ -25,6 +25,7 @@ import structlog
 
 from src.config import Settings
 from src.services.metrics import REFERENCE_SEARCHES
+from src.services.prompt_store import load_reference_judge_prompts
 from src.services.quota import QuotaExceeded, QuotaUnavailable, reserve
 from src.services.references import (
     ReferenceImage,
@@ -92,27 +93,8 @@ MEDIA_DOMAINS = (
     "mashable.com",
 )
 
-JUDGE_PROMPT = """You are checking candidate reference photos for the product "{subject}".
-IMPORTANT: "{subject}" has been officially released. Your training data may predate it. Do NOT use your own
-knowledge to decide whether it exists or what it looks like, and do not reject an image because you think
-the product is unreleased. Decide only from the images below.
-
-Below are {n} candidate images, each labelled with an index, source domain and page title. The labels are
-context only; base every decision on what is visible.
-
-Step 1: Compare all candidates that show this kind of product and find the exterior design that the MAJORITY
-of them show consistently (camera module shape and extent, lens layout, flash position, back panel). Describe
-it in `consensus_appearance`. Images showing a different design are a minority and must not shape the consensus.
-Step 2: For each image, decide whether it shows the product with that majority design ("matches_consensus").
-Reject: a different design (older/other models), concept or fan renders, product mostly hidden by a case or
-accessory, collages of several different products, text-dominated images, screenshots, unrelated products.
-Also record whether the whole device is in frame ("whole_device": false for close-ups or crops that cut part
-of it off). This is for ranking only and does not affect "matches_consensus".
-
-Return JSON only:
-{{"consensus_appearance": str,
-  "images": [{{"index": int, "matches_consensus": bool, "view": "back|front|side|other", "whole_device": bool,
-              "kind": "photo|official_render|concept|unrelated", "reason": str}}]}}"""
+# JUDGE_PROMPT 已外置至 src/prompts/reference_judge.toml（保留模块级同名引用兼容测试读取）。
+JUDGE_PROMPT = load_reference_judge_prompts(None).judge.prompt.strip()
 
 
 @dataclass
@@ -287,7 +269,8 @@ async def _fetch(candidates: list[Candidate], client: httpx.AsyncClient) -> list
 
 async def _judge(subject: str, batch: list[Candidate], settings: Settings, client: httpx.AsyncClient) -> str:
     """One vision call over the whole batch; fills each candidate's verdict, returns the consensus."""
-    content: list[dict] = [{"type": "text", "text": JUDGE_PROMPT.format(subject=subject, n=len(batch))}]
+    prompt_tpl = load_reference_judge_prompts(settings).judge.prompt.strip()
+    content: list[dict] = [{"type": "text", "text": prompt_tpl.format(subject=subject, n=len(batch))}]
     for i, c in enumerate(batch):
         content.append({"type": "text", "text": f"[{i}] domain={c.domain} title={c.title or ''}"[:300]})
         content.append({"type": "image_url", "image_url": {"url": c.image.data_uri}})
@@ -336,7 +319,8 @@ def _select(batch: list[Candidate], limit: int) -> list[Candidate]:
 
 
 async def _search(subject: str, settings: Settings, client: httpx.AsyncClient) -> SearchOutcome:
-    query = f"{subject} official product photo"
+    query_tpl = load_reference_judge_prompts(settings).search.query_template.strip()
+    query = query_tpl.format(subject=subject)
     started = time.perf_counter()
     data = await _tavily_search(query, settings, client)
     search_ms = int((time.perf_counter() - started) * 1000)
