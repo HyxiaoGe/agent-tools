@@ -1,0 +1,13 @@
+# 火山方舟 Seedream 系列（doubao-seedream-*）生图提示词配置。
+# 方舟多图输入放在 image 数组中，官方规范通过正文里的“图1 / 图2”对齐各参考图角色。
+
+[prompt]
+prefix = ""
+suffix = ""
+style_template = "{prompt}, style: {style}"
+edit_apply_style = true
+edit_template = "{prompt}"
+
+[references]
+single_hint = "参考图是 {subject} 的真实照片，外观以它为准。"
+with_edit_source_hint = "图1是要修改的原图；图{subject_index}是 {subject} 的真实照片，外观以它为准。"

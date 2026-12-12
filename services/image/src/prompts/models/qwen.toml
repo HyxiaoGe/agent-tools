@@ -1,0 +1,16 @@
+# 阿里云百炼 Qwen-Image 系列（qwen-image-*）生图提示词与原生扩写开关配置。
+
+[prompt]
+prefix = ""
+suffix = ""
+style_template = "{prompt}, style: {style}"
+edit_apply_style = true
+edit_template = "{prompt}"
+
+[references]
+single_hint = "参考图是 {subject} 的真实照片，外观以它为准。"
+with_edit_source_hint = "图1是要修改的原图；图{subject_index}是 {subject} 的真实照片，外观以它为准。"
+
+[parameters]
+# 默认关闭百炼服务端自动改写以保持缓存一致性与提示词原意；离线评测对比时可单独改为 true
+prompt_extend = false

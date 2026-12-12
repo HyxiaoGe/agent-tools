@@ -165,6 +165,17 @@ python scripts/check_architecture.py                                  # 分层�
 - 新模型上线尝鲜时，无需改代码发版，直接在 `extra_models` 中声明模型 ID 与上游（`"Google"` / `"Volcano"` / `"Alibaba"`）即可立即用于主备路由或显式 `model` 调用。
 - `GET /v1/models` 返回中的 `routing` 字段可随时查看当前生效的路由快照及来源（`settings` 或 `file`）。
 
+### 提示词分层 TOML 与零重启调优（`src/prompts/` + `storage/prompts/`）
+
+所有给模型看的提示词均已从代码抽离为独立 TOML（标准库 `tomllib` 解析，按“家族基线 → 单模型覆盖 → 运行期热覆盖”逐层合并）：
+
+- `src/prompts/mcp_v2.toml`：`/v2/mcp` 工具说明、参数契约及成功/失败防幻觉话术；
+- `src/prompts/reference_judge.toml`：`reference_subject` 搜索词与视觉评审 Prompt；
+- `src/prompts/models/{gemini,seedream,qwen}.toml`：各供应商家族默认报文拼接模板；
+- `src/prompts/models/<model_id>.toml`（如 `gemini-nano-banana-3.toml`）：单模型专属覆盖，主备回退时每次尝试自动按目标模型自己的 TOML 渲染，互不串味。
+
+线上热调优或 A/B 测试时，直接在 `services/image/storage/prompts/` 下放同名相对路径的 `.toml`（只需写要覆盖的字段），保存即按 `mtime` 自动生效（语法或字段写错会自动拒绝并保留上一版合法配置）；离线评测脚本也可直接调用 `load_model_prompt(model_id, provider, custom_toml=Path(...))` 对比不同候选 TOML。
+
 ### 方式二：修改 `.env` 基线并重建容器
 
 ```bash

@@ -1,0 +1,12 @@
+# Gemini Nano Banana 3（gemini-nano-banana-3）专属提示词配置。
+# 未填写的字段自动继承同目录的 gemini.toml；单独评测或调优 Nano Banana 3 时直接修改本文件或放置 storage/prompts/models/gemini-nano-banana-3.toml。
+
+[prompt]
+# Nano Banana 3 为原生多模态推理底座，独立成句的风格提示与原图保持约束比逗号标签更自然
+style_template = "{prompt}\nStyle: {style}."
+edit_apply_style = true
+edit_template = "{prompt}"
+
+[references]
+single_hint = "参考图是 {subject} 的真实照片，外观以它为准。"
+with_edit_source_hint = "第 1 张附图是要修改的原图，未要求改动的部分保持原样；第 {subject_index} 张附图是 {subject} 的真实参考照片，该主体的外观以它为准。"

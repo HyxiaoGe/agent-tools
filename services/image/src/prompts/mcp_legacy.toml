@@ -1,0 +1,6 @@
+# 旧版 /mcp（公开静态 URL 契约，供 Claude Code 及旧调用方使用）工具说明配置。
+
+[server]
+instructions = """
+Use generate_image to create images or edit existing images with reference_images and edit instructions. For another edit, pass the previous image_url as a reference. quality=standard selects the configured standard model; quality=high selects the high-quality tier; an explicit model takes priority. See the tool description for coordinate editing and supported input limits.
+"""

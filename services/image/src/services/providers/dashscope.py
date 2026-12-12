@@ -69,6 +69,8 @@ async def call_qwen_images(
     aspect_ratio: str | None = None,
     size: str | None = None,
     reference_images: list[ReferenceImage] | None = None,
+    *,
+    prompt_extend: bool = False,
 ) -> tuple[bytes, str]:
     """Call Bailian's native DashScope sync API for Qwen-Image; return (image_bytes, format)."""
     if not settings.dashscope_api_key:
@@ -85,7 +87,7 @@ async def call_qwen_images(
             "size": resolve_qwen_size(aspect_ratio, size).replace("x", "*"),
             "n": 1,
             "watermark": False,
-            "prompt_extend": False,
+            "prompt_extend": prompt_extend,
         },
     }
 
