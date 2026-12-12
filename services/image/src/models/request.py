@@ -8,12 +8,15 @@ from pydantic import BaseModel, Field, field_validator
 # Enough for a few views of one subject (front / back / side); every image is
 # downloaded per request and sent upstream inline, so more costs latency and size.
 MAX_REFERENCE_IMAGES = 3
+_MODEL_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_./:-]{1,120}$")
 ImageQuality = Literal["standard", "high"]
 
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=10000, description="Text prompt")
-    model: str | None = Field(None, description="Image model ID; see GET /v1/models. Overrides quality when set.")
+    model: str | None = Field(
+        None, max_length=120, description="Image model ID; see GET /v1/models. Overrides quality when set."
+    )
     quality: ImageQuality | None = Field(
         None,
         description="Model preference: standard selects the configured standard-tier model for everyday images "
@@ -31,6 +34,7 @@ class GenerateRequest(BaseModel):
     style: str | None = Field(None, max_length=200, description="Style hint e.g. watercolor")
     fallback_model: str | None = Field(
         None,
+        max_length=120,
         description="Model to retry with if the primary model's content filter blocks the request or its "
         "provider is unavailable. Omitted: the service's DEFAULT_FALLBACK_MODEL chain, tried in order. "
         "Generation timeouts may use the next backup within the remaining total budget, without resending "
@@ -60,6 +64,20 @@ class GenerateRequest(BaseModel):
         False,
         description="Skip the cache and generate a new image (e.g. regenerate). The result still replaces the cache entry.",
     )
+
+    @field_validator("model", "fallback_model", mode="before")
+    @classmethod
+    def normalize_empty_model(cls, v: object) -> object:
+        return None if v == "" else v
+
+    @field_validator("model", "fallback_model")
+    @classmethod
+    def validate_model_identifier(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if not _MODEL_NAME_PATTERN.fullmatch(v):
+            raise ValueError("model identifier contains invalid characters")
+        return v
 
     @field_validator("reference_images")
     @classmethod

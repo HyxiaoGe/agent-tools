@@ -131,3 +131,19 @@ async def test_in_memory_mcp_without_http_identity_cannot_generate(app, mock_tra
             result = await mcp_client.call_tool(name, args)
             assert result.structured_content["error"]["code"] == "unauthorized"
     assert mock_transport.call_count == 0
+
+
+async def test_playground_and_custom_valid_scenes_are_preserved_in_usage(client, app, secured, tmp_path):
+    from src.services.usage import usage_store
+
+    db_path = str(tmp_path / "usage_scene.sqlite3")
+    app.state.settings.usage_enabled = True
+    app.state.settings.usage_db_path = db_path
+    resp = await client.post(
+        "/v1/generate",
+        headers={"Authorization": "Bearer " + FUSION_KEY, "X-Image-Scene": "playground"},
+        json={"prompt": "a lighthouse", "model": "doubao-seedream-5-0-flash"},
+    )
+    assert resp.status_code == 200
+    summary = await usage_store(db_path, 90).summary("fusion")
+    assert any(item["scene"] == "playground" and item["requests"] == 1 for item in summary["breakdown"])

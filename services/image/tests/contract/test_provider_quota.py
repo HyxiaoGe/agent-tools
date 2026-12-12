@@ -218,3 +218,70 @@ def test_provider_limits_are_validated():
             parse_provider_limits(raw)
     with pytest.raises(ValueError, match="unknown provider"):
         Settings(_env_file=None, provider_daily_limits="seedream=5")
+
+
+@pytest.mark.asyncio
+async def test_reserved_quota_is_released_when_start_attempt_fails(client, app, gemini_ok, monkeypatch, tmp_path):
+    from src.services.usage import UsageStore
+
+    app.state.settings.provider_daily_limits = "google=1"
+    app.state.settings.usage_enabled = True
+    app.state.settings.usage_db_path = str(tmp_path / "usage_rollback.sqlite3")
+
+    async def boom(*_args, **_kwargs):
+        raise OSError("sqlite busy")
+
+    monkeypatch.setattr(UsageStore, "start_attempt", boom)
+    resp = await post(client, "should rollback quota")
+    assert resp.status_code == 503
+    assert resp.json()["error"] == "usage_unavailable"
+    assert gemini_ok.calls["gemini"] == 0
+    assert await usage(app, "google") == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_reserved_quota_is_released_on_cancel_before_submit_and_empty_model_is_accepted(
+    client, app, gemini_ok, monkeypatch
+):
+    app.state.settings.provider_daily_limits = "google=1"
+
+    entered = asyncio.Event()
+
+    async def stall_before_submit(*_args, **_kwargs):
+        entered.set()
+        await asyncio.sleep(10)
+
+    orig_invoke = generator._invoke_model
+    monkeypatch.setattr(generator, "_invoke_model", stall_before_submit)
+    task = asyncio.create_task(post(client, "cancelled before submit"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await usage(app, "google") == (0, 0)
+
+    # 恢复后空字符串 model="" 与 fallback_model="" 均兼容回退到默认模型/默认备用链并正常占 1 次配额
+    monkeypatch.setattr(generator, "_invoke_model", orig_invoke)
+    ok = await post(client, "empty model string", model="", fallback_model="")
+    assert ok.status_code == 200
+    assert await usage(app, "google") == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_release_does_not_delete_concurrent_reserve_increment(app):
+    day = quota.beijing_today()
+    redis = app.state.redis
+    settings = app.state.settings
+    # 先占 1 次再退回，模拟退回到 0 或过期键退回 -1 期间并发新请求 reserve() 写入 1
+    await quota.reserve(redis, settings, "volcano", limits={"volcano": 5})
+    await asyncio.gather(
+        quota.release(redis, "volcano", day),
+        quota.reserve(redis, settings, "volcano", limits={"volcano": 5}),
+    )
+    assert await usage(app, "volcano") == (1, 0)
+
+    # 键不存在时调用 release 与并发 reserve 交错，最终计数仍精确为 1 且带 TTL
+    await quota.release(redis, "tavily", day)
+    assert await usage(app, "tavily") == (0, 0)
+    ttl = await redis.ttl(quota._key("tavily", "calls", day))
+    assert ttl > 0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import logging.config
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ from app.server import (
     READ_ONLY_TOOLS,
     RedactKey,
     _configure_logging,
+    _uvicorn_log_config,
     build_server,
     upstream_client,
 )
@@ -97,8 +99,9 @@ async def test_health_route_is_served_without_mcp_handshake():
     assert response.json() == {"status": "ok"}
 
 
-def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere():
+def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere(capsys, caplog):
     _configure_logging(KEY)
+    logging.config.dictConfig(_uvicorn_log_config(KEY))
     assert {logging.getLogger(name).level for name in HTTP_CLIENT_LOGGERS} == {logging.WARNING}
 
     record = logging.LogRecord(
@@ -111,4 +114,24 @@ def test_http_client_loggers_are_quiet_and_key_is_redacted_everywhere():
     other = logging.LogRecord("x", logging.INFO, __file__, 1, "GET /x?KEY=other-secret", None, None)
     RedactKey(KEY).filter(other)
     assert "other-secret" not in other.getMessage()
+
+    capsys.readouterr()
+    caplog.clear()
+    for logger_name in ("fastmcp.server.server", "uvicorn.error"):
+        try:
+            raise RuntimeError(f"boom https://mcp.map.qq.com/mcp?key={KEY}&format=0")
+        except RuntimeError:
+            logging.getLogger(logger_name).exception(f"failed ?key={KEY}")
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1000", "POST", f"/mcp?key={KEY}&format=0", "1.1", 200
+    )
+    captured = capsys.readouterr()
+    assert KEY not in caplog.text and "key=<redacted>" in caplog.text
+    assert KEY not in (captured.out + captured.err)
+    assert (captured.out + captured.err).count("key=<redacted>") >= 3
+    from fastmcp.utilities.logging import temporary_log_level
+
+    with temporary_log_level("DEBUG"):
+        assert logging.getLogger("fastmcp").handlers == []
+    assert logging.getLogger("fastmcp").handlers == []
     assert all(isinstance(f, RedactKey) for f in logging.getLogger().handlers[0].filters)

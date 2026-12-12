@@ -322,11 +322,12 @@ async def test_mcp_tool_name_is_recorded_for_tool_calls_only(client, settings):
     await client.post("/image/mcp/", json={**call, "params": {"name": "generate_image"}}, headers=auth())
 
     rows = usage_rows(settings)
-    assert [row["tool"] for row in rows] == ["get_trending_topics", None, None, None, "generate_image"]
+    assert [row["tool"] for row in rows] == ["get_trending_topics", None, "unknown", None, "generate_image"]
     report = summarize(settings.usage_db_path, app_id="fusion", days=1)
     assert {(row["service"], row["tool"], row["requests"]) for row in report["breakdown"]} == {
         ("trends", "get_trending_topics", 1),
-        ("trends", None, 2),
+        ("trends", None, 1),
+        ("trends", "unknown", 1),
         ("search", None, 1),
         ("image", "generate_image", 1),
     }
@@ -336,7 +337,7 @@ async def test_mcp_tool_name_must_be_well_formed(client, settings):
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bad name\n", "arguments": {}}}
     await client.post("/trends/mcp", json=call, headers=auth())
     (row,) = usage_rows(settings)
-    assert row["tool"] is None
+    assert row["tool"] == "unknown"
 
 
 def test_usage_store_adds_tool_column_to_an_existing_table(tmp_path):
@@ -515,7 +516,16 @@ async def call_asgi(app, path: str, *, headers: list[tuple[bytes, bytes]] = (), 
     return sent
 
 
-@pytest.mark.parametrize("path", ["/image/static/../mcp", "/image/static/./x", "/search/a/../b"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/image/static/../mcp",
+        "/image/static/./x",
+        "/search/a/../b",
+        "/search//health",
+        "/search/a\\b",
+    ],
+)
 async def test_dot_segments_are_rejected(settings, upstreams, path):
     app = create_app(settings, {name: upstreams.transport(name) for name in SERVICES})
     async with app.router.lifespan_context(app):
@@ -558,3 +568,87 @@ async def test_usage_is_recorded_when_caller_disconnects_after_full_response(set
     assert sent[0]["status"] == 404
     (row,) = usage_rows(settings)
     assert (row["service"], row["path"], row["status"], row["scene"]) == ("image", "/health", 404, "smoke_test")
+
+
+async def test_stream_is_closed_and_recorded_when_send_is_cancelled_before_body_iteration(settings, upstreams):
+    closed = False
+
+    class TrackedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"hello"
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed = True
+
+    upstreams.handlers["search"] = lambda request: httpx.Response(200, stream=TrackedStream())
+    app = create_app(settings, {name: upstreams.transport(name) for name in SERVICES})
+    headers = [(b"authorization", f"Bearer {FUSION_KEY}".encode())]
+
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        await anyio.sleep_forever()
+
+    async def stalling_send(message):
+        # 模拟 http.response.start 发送时写缓冲挂起随后任务被取消，此时 body_stream 尚未开始迭代。
+        if message["type"] == "http.response.start":
+            await anyio.sleep(10)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/search/search",
+        "raw_path": b"/search/search",
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 1),
+        "server": ("gateway", 80),
+    }
+    async with app.router.lifespan_context(app):
+        with anyio.move_on_after(0.05):
+            await app(scope, receive, stalling_send)
+    assert closed is True
+    (row,) = usage_rows(settings)
+    assert (row["service"], row["status"], row["outcome"]) == ("search", 200, "ok")
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("DELETE", "/search/cache"),
+        ("GET", "/search/providers"),
+        ("GET", "/search/usage/daily"),
+        ("GET", "/search/usage/firecrawl/historical"),
+        ("GET", "/image/metrics"),
+        ("GET", "/image/v1/quota"),
+        ("GET", "/image/openapi.json"),
+        ("GET", "/reader/docs"),
+        ("GET", "/reader/usage/daily"),
+    ],
+)
+async def test_internal_and_doc_paths_are_blocked(client, upstreams, method, path):
+    response = await client.request(method, path, headers=auth())
+    assert response.status_code == 404
+    assert response.json()["error"] == "not_found"
+    assert all(reqs == [] for reqs in upstreams.requests.values())
+
+
+async def test_sandbox_allows_up_to_20mb_body(settings, upstreams):
+    settings.products["fusion"] = ProductConfig(service_key_env="FUSION_SERVICE_KEY", services=["sandbox", "search"])
+    settings.max_request_body_bytes = 10
+    settings.sandbox_max_request_body_bytes = 20
+    app = create_app(settings, {name: upstreams.transport(name) for name in SERVICES})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as http:
+            ok = await http.put("/sandbox/v1/workspaces/w1/file?path=a.bin", content=b"x" * 18, headers=auth())
+            too_big = await http.put("/sandbox/v1/workspaces/w1/file?path=a.bin", content=b"x" * 21, headers=auth())
+    assert ok.status_code == 200
+    assert too_big.status_code == 413

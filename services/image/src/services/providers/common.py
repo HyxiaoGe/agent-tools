@@ -44,6 +44,12 @@ search_stats: ContextVar[dict[str, object] | None] = ContextVar("search_stats", 
 log_fields: ContextVar[dict[str, object]] = ContextVar("log_fields")
 
 
+def get_log_fields() -> dict[str, object]:
+    """返回当前请求的日志上下文字典；未初始化时返回独立空字典，避免无参 get() 抛 LookupError 或污染共享默认对象。"""
+    current = log_fields.get(None)
+    return current if current is not None else {}
+
+
 class GenerationError(Exception):
     """Raised when image generation fails; carries a caller-facing ErrorCode.
 
@@ -152,7 +158,8 @@ async def post_with_retries(
         run = usage_run.get()
         attempt_id = None
         if run and run.store:
-            alias = log_fields.get({}).get("credential_alias") if provider == "ark" else f"shared-{provider}"
+            fields = get_log_fields()
+            alias = fields.get("credential_alias") if provider == "ark" else f"shared-{provider}"
             try:
                 attempt_id = await run.store.start_attempt(
                     run.request_id,
@@ -160,9 +167,7 @@ async def post_with_retries(
                         "model": model,
                         "provider": provider,
                         "credential_alias": alias,
-                        "credential_resource_id": log_fields.get({}).get("credential_resource_id")
-                        if provider == "ark"
-                        else None,
+                        "credential_resource_id": fields.get("credential_resource_id") if provider == "ark" else None,
                     },
                 )
             except Exception:

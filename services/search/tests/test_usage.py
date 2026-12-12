@@ -6,6 +6,12 @@ class FakePipeline:
         self.redis = redis
         self.ops = []
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
     def incrby(self, key: str, amount: int):
         self.ops.append(("incrby", key, amount))
         return self
@@ -14,21 +20,29 @@ class FakePipeline:
         self.ops.append(("incr", key))
         return self
 
+    def expire(self, key: str, ttl: int):
+        self.ops.append(("expire", key, ttl))
+        return self
+
     async def execute(self):
         for op in self.ops:
             if op[0] == "incrby":
                 _, key, amount = op
                 self.redis.values[key] = int(self.redis.values.get(key, 0)) + amount
-            else:
+            elif op[0] == "incr":
                 _, key = op
                 self.redis.values[key] = int(self.redis.values.get(key, 0)) + 1
+            elif op[0] == "expire":
+                _, key, ttl = op
+                self.redis.ttls[key] = ttl
 
 
 class FakeRedis:
     def __init__(self, values: dict[str, int | str] | None = None):
         self.values = values or {}
+        self.ttls: dict[str, int] = {}
 
-    def pipeline(self):
+    def pipeline(self, transaction: bool = True):
         return FakePipeline(self)
 
     async def mget(self, keys: list[str]):
@@ -66,6 +80,10 @@ async def test_record_search_credits_increments_daily_credit_and_request_keys(mo
     assert redis.values == {
         "usage:firecrawl:credits:day:2026-06-25": 7,
         "usage:firecrawl:requests:day:2026-06-25": 1,
+    }
+    assert redis.ttls == {
+        "usage:firecrawl:credits:day:2026-06-25": 90 * 86400,
+        "usage:firecrawl:requests:day:2026-06-25": 90 * 86400,
     }
 
 

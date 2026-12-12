@@ -14,6 +14,7 @@ import os
 import re
 from typing import Any
 
+import fastmcp
 import httpx
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports.http import StreamableHttpTransport
@@ -89,7 +90,7 @@ _KEY_QUERY = re.compile(r"(?i)(\bkey=)[^&\s\"'<>]+")
 
 
 class RedactKey(logging.Filter):
-    """兜底：任何日志里出现密钥本身或 key= 查询参数都替换掉，不依赖各库的日志级别。"""
+    """兜底：任何日志消息与异常栈里出现密钥本身或 key= 查询参数都替换掉，不依赖各库的日志级别。"""
 
     def __init__(self, api_key: str):
         super().__init__()
@@ -103,14 +104,65 @@ class RedactKey(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = self._clean(record.getMessage())
         record.args = None
+        if record.exc_info:
+            record.exc_text = self._clean(logging.Formatter().formatException(record.exc_info))
+            record.exc_info = None
+        elif record.exc_text:
+            record.exc_text = self._clean(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self._clean(record.stack_info)
         return True
+
+
+class RedactingFormatter(logging.Formatter):
+    def __init__(self, api_key: str, fmt: str = "%(levelname)s %(name)s %(message)s"):
+        super().__init__(fmt)
+        self._redact = RedactKey(api_key)
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._redact._clean(super().format(record))
+
+
+def _uvicorn_log_config(api_key: str) -> dict[str, Any]:
+    """覆盖 uvicorn 默认 dictConfig，确保 uvicorn.error / uvicorn.access 的独立 handler 同样经过脱敏。"""
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"redacting": {"()": RedactingFormatter, "api_key": api_key}},
+        "filters": {"redact_key": {"()": RedactKey, "api_key": api_key}},
+        "handlers": {
+            "default": {
+                "class": "logging.StreamHandler",
+                "formatter": "redacting",
+                "filters": ["redact_key"],
+                "stream": "ext://sys.stderr",
+            }
+        },
+        "loggers": {
+            "uvicorn": {"handlers": ["default"], "level": "INFO", "propagate": False},
+            "uvicorn.error": {"level": "INFO"},
+            "uvicorn.access": {"handlers": ["default"], "level": "INFO", "propagate": False},
+        },
+    }
 
 
 def _configure_logging(api_key: str) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     for name in HTTP_CLIENT_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
+    # 锁定 fastmcp 日志自配置开关并收归根 logger，防止后续 temporary_log_level 重新挂载 RichHandler。
+    fastmcp.settings.log_enabled = False
+    fastmcp_logger = logging.getLogger("fastmcp")
+    fastmcp_logger.handlers.clear()
+    fastmcp_logger.propagate = True
+    for name, obj in list(logging.root.manager.loggerDict.items()):
+        if isinstance(obj, logging.Logger) and name.startswith("fastmcp."):
+            obj.handlers.clear()
+            obj.propagate = True
+    formatter = RedactingFormatter(api_key)
     for handler in logging.getLogger().handlers:
+        handler.setFormatter(formatter)
+        handler.filters = [f for f in handler.filters if not isinstance(f, RedactKey)]
         handler.addFilter(RedactKey(api_key))
 
 
@@ -122,7 +174,13 @@ def main() -> None:
     timeout = float(os.environ.get("TMAP_CALL_TIMEOUT_SECONDS", "30"))
     url = os.environ.get("TMAP_MCP_URL", DEFAULT_UPSTREAM_URL)
     server = build_server(upstream_client(api_key, url=url, call_timeout_seconds=timeout))
-    server.run(transport="http", host="0.0.0.0", port=int(os.environ.get("MCP_PORT", "3336")), show_banner=False)
+    server.run(
+        transport="http",
+        host="0.0.0.0",
+        port=int(os.environ.get("MCP_PORT", "3336")),
+        show_banner=False,
+        uvicorn_config={"log_config": _uvicorn_log_config(api_key)},
+    )
 
 
 if __name__ == "__main__":

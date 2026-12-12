@@ -180,3 +180,27 @@ def test_429_concurrency_is_not_reported_as_quota_exhaustion():
         response = client.post("/api/run", json={"tool": "search_web", "arguments": {"query": "Python"}})
         assert response.status_code == 429
         assert response.json()["error"]["code"] == "rate_limited"
+
+
+@pytest.mark.parametrize("error_code", ["rate_limited", "quota_exhausted"])
+def test_mcp_is_error_preserves_structured_error_code(error_code):
+    def structured_error(request):
+        if json.loads(request.content)["method"] != "tools/call":
+            return upstream(request)
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "Upstream rate limit or quota message"}],
+                    "structuredContent": {"error": {"code": error_code, "tool": "query-docs"}},
+                }
+            },
+        )
+
+    with TestClient(create_app(settings(), transport=httpx.MockTransport(structured_error))) as client:
+        response = client.post(
+            "/api/run", json={"tool": "query-docs", "arguments": {"libraryId": "/fastapi/fastapi", "query": "lifespan"}}
+        )
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == error_code

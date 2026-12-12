@@ -39,12 +39,19 @@ class Limiter:
                 if value.active or (value.calls and value.calls[-1] > cutoff)
             }
             self.day = day
+        tick = time.monotonic()
         if identity not in self.visitors:
+            if len(self.visitors) >= self.settings.max_visitors:
+                cutoff = tick - 60
+                self.visitors = {
+                    key: value
+                    for key, value in self.visitors.items()
+                    if value.active or (value.calls and value.calls[-1] > cutoff)
+                }
             if len(self.visitors) >= self.settings.max_visitors:
                 raise LimitError("busy", "试用访问较多，请稍后再试。", 60)
             self.visitors[identity] = Visitor()
         visitor = self.visitors[identity]
-        tick = time.monotonic()
         while visitor.calls and visitor.calls[0] <= tick - 60:
             visitor.calls.popleft()
         if visitor.active or self.active >= self.settings.max_concurrent:

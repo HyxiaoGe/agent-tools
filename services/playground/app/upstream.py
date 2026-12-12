@@ -107,13 +107,39 @@ async def call_tool(client, name, tool, arguments, identity):
         if not reply or "error" in reply:
             raise UpstreamError("tool_error")
         result = reply.get("result")
-        if not isinstance(result, dict) or result.get("isError"):
+        if not isinstance(result, dict):
             raise UpstreamError("tool_error")
         data = result.get("structuredContent")
         # FastMCP 会把返回字符串的工具包装成 {"result": "JSON 或正文"}。
         # 必须先解开这一层，再校验具体工具的数据契约。
         if isinstance(data, dict) and set(data) == {"result"} and isinstance(data["result"], str):
             data = text_result(data["result"])
+        if result.get("isError"):
+            if not isinstance(data, dict) or not data:
+                content = result.get("content", [])
+                if isinstance(content, list):
+                    text = "\n".join(
+                        part["text"]
+                        for part in content
+                        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+                    )
+                    with suppress(json.JSONDecodeError):
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            data = parsed
+            error_info = data.get("error") if isinstance(data, dict) else None
+            code = (
+                error_info.get("code")
+                if isinstance(error_info, dict) and isinstance(error_info.get("code"), str)
+                else None
+            )
+            if code in {"rate_limited", "quota_exhausted"}:
+                raise UpstreamError(code, 429)
+            if isinstance(data, dict) and (data.get("ok") is False or data.get("success") is False):
+                return data
+            if code:
+                return {"ok": False, "error": {"code": code}}
+            raise UpstreamError("tool_error")
         if not isinstance(data, dict) or not data:
             content = result.get("content", [])
             if not isinstance(content, list):

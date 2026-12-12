@@ -85,6 +85,9 @@ class CheckUrlTests(unittest.TestCase):
             "http://printer.local/",
             "http://db.internal/",
             "http://search-service:8080/search",  # 容器名
+            "http://[64:ff9b::7f00:1]/",  # RFC 6052 NAT64
+            "http://[::7f00:1]/",
+            "http://224.0.0.1/",  # 多播
         ]:
             with self.subTest(url=url):
                 with self.assertRaises(url_safety.UrlRejected) as raised:

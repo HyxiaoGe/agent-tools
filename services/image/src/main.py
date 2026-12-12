@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import http.cookiejar
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 import redis.asyncio as aioredis
 import structlog
 from fastapi import FastAPI
@@ -75,20 +77,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.redis = redis_client
         app.state.cache = cache_service
         app.state.mcp = mcp
-        if settings.usage_enabled:
-            path = settings.usage_db_path or str(Path(settings.storage_dir).parent / "usage.sqlite3")
-            await usage_store(path, settings.usage_retention_days).ping()
-        init_mcp(settings, cache_service, http_client=getattr(app.state, "http_client", None))
-        app.state.image_store = image_store(settings)
-        init_owned_mcp(
-            settings, cache_service, app.state.image_store, http_client=getattr(app.state, "http_client", None)
-        )
-        storage_path = Path(settings.storage_dir)
-        storage_path.mkdir(parents=True, exist_ok=True)
-        async with mcp_app.lifespan(app), v2_app.lifespan(app):
-            yield
-        # Shutdown
-        await redis_client.aclose()
+        created_http_client = False
+        http_client = getattr(app.state, "http_client", None)
+        if http_client is None:
+            # 共享连接池不跨请求/跨产品持久化任何 Set-Cookie。
+            cookie_jar = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            http_client = httpx.AsyncClient(cookies=cookie_jar)
+            app.state.http_client = http_client
+            created_http_client = True
+        try:
+            if settings.usage_enabled:
+                path = settings.usage_db_path or str(Path(settings.storage_dir).parent / "usage.sqlite3")
+                await usage_store(path, settings.usage_retention_days).ping()
+            init_mcp(settings, cache_service, http_client=http_client)
+            app.state.image_store = image_store(settings)
+            init_owned_mcp(settings, cache_service, app.state.image_store, http_client=http_client)
+            storage_path = Path(settings.storage_dir)
+            storage_path.mkdir(parents=True, exist_ok=True)
+            async with mcp_app.lifespan(app), v2_app.lifespan(app):
+                yield
+        finally:
+            if created_http_client:
+                await http_client.aclose()
+                if getattr(app.state, "http_client", None) is http_client:
+                    delattr(app.state, "http_client")
+            await redis_client.aclose()
 
     app = FastAPI(
         title="Image Service",

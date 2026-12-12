@@ -21,8 +21,10 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+import direct_read
 import quota
-from direct_read import DirectPage, DirectThin, read_direct
+import url_safety
+from direct_read import DirectPage, DirectThin, DirectUnsafe, read_direct
 from mcp_server import build_mcp
 
 
@@ -619,23 +621,26 @@ async def read_url(
     url: str = Query(..., description="要读取的网页 URL"),
     full: Annotated[bool, Query(description="跳过正文提取，返回整页 Markdown")] = False,
 ):
-    # 校验 URL 格式
+    started_at = _monotonic()
+    # 校验 URL 格式、主机与 DoH 解析结果（纳入 10s 总时限并复用首跳解析；拦截私网/本机/单段容器名/账密，不回显原 URL）
     try:
-        parsed = urlparse(url)
-        hostname = parsed.hostname
-        parsed.port
-    except ValueError:
+        target = url_safety.check_url(url, allow_sensitive_query=True)
+    except url_safety.UrlRejected:
         raise HTTPException(status_code=422, detail="URL 格式无效") from None
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or not hostname:
-        raise HTTPException(status_code=422, detail="URL 格式无效")
-    return await read_page(url, full)
+    host = (urlparse(target).hostname or "").lower().rstrip(".")
+    try:
+        if await url_safety.resolves_to_private(host, timeout=READ_TOTAL_TIMEOUT):
+            raise HTTPException(status_code=422, detail="URL 格式无效")
+        return await read_page(url, full, started_at=started_at)
+    finally:
+        url_safety.clear_preresolved()
 
 
-async def read_page(url: str, full: bool = False) -> ReadResponse:
+async def read_page(url: str, full: bool = False, *, started_at: float | None = None) -> ReadResponse:
     """读一次网页（REST /read 和 MCP read_page 共用）。调用方已校验过网址；没读到抛 ReadFailed。"""
     parsed = urlparse(url)
     hostname = parsed.hostname
-    start = _monotonic()
+    start = _monotonic() if started_at is None else started_at
     deadline = start + READ_TOTAL_TIMEOUT
     domain = hostname
     favicon = f"{GOOGLE_FAVICON_API}{parsed.netloc}"
@@ -663,7 +668,13 @@ async def read_page(url: str, full: bool = False) -> ReadResponse:
 
     # 直接抓取只给正文，导航不会占满调用方的正文窗口；表格、列表类页面可能提取不全，
     # 调用方需要整页时传 full=true 跳过它。
-    direct_task = None if full else asyncio.create_task(read_direct(url, domain))
+    async def _direct() -> DirectPage | DirectThin | DirectUnsafe | None:
+        result = await read_direct(url, domain)
+        if result is None and (skip_kind := direct_read.last_skip_kind.get()) in ("private_address", "url_credentials"):
+            return DirectUnsafe(skip_kind)
+        return result
+
+    direct_task = None if full else asyncio.create_task(_direct())
     tavily_task = None
     firecrawl_task = None
     # 同时发出的读取方式各算一次尝试，Jina 另按自己的实际次数算。
@@ -671,6 +682,7 @@ async def read_page(url: str, full: bool = False) -> ReadResponse:
     jina = _JinaOutcome()
     jina_task = None
     page_gone: int | None = None
+    unsafe_target = False
     firecrawl_page_status: int | None = None
     pending = {direct_task} if direct_task is not None else set()
     try:
@@ -678,72 +690,88 @@ async def read_page(url: str, full: bool = False) -> ReadResponse:
             await asyncio.wait(pending, timeout=DIRECT_HEDGE_DELAY)
             if direct_task.done():
                 pending.discard(direct_task)
-                if isinstance(page := direct_task.result(), DirectPage):
+                page = direct_task.result()
+                if isinstance(page, DirectPage):
                     return respond(page.content, page.title, "direct", 1)
+                if isinstance(page, DirectUnsafe):
+                    unsafe_target = True
 
-        if _firecrawl_pool:
-            firecrawl_task = asyncio.create_task(
-                _read_with_firecrawl(url, domain, deadline, full)
-            )
-            provider_attempts += 1
-            pending.add(firecrawl_task)
-        if _tavily_pool:
-            tavily_task = asyncio.create_task(_read_with_tavily(url, domain))
-            provider_attempts += 1
-            pending.add(tavily_task)
-        # Jina 慢且不区分错误页，只在 Firecrawl 失败后兜底；没配 Firecrawl 时直接上。
-        # 直接抓取已经打开了页面、只是提不出正文（多半是脚本渲染的页面）时也直接上：页面不是错误页，
-        # 不用等 Firecrawl 判断；Firecrawl 对这类页面常常好几秒后才报错，再轮到 Jina 就超过总时限了
-        # （2026-11-09 今日头条文章：Firecrawl 5.8 秒报 500，Jina 只剩不到 4 秒没读完；给够时间 Jina 2 秒读到）。
-        def start_jina() -> None:
-            nonlocal jina_task
-            if jina_task is None:
-                jina_task = asyncio.create_task(_read_with_jina(url, deadline, jina))
-                pending.add(jina_task)
+        if not unsafe_target:
+            if _firecrawl_pool:
+                firecrawl_task = asyncio.create_task(
+                    _read_with_firecrawl(url, domain, deadline, full)
+                )
+                provider_attempts += 1
+                pending.add(firecrawl_task)
+            if _tavily_pool:
+                tavily_task = asyncio.create_task(_read_with_tavily(url, domain))
+                provider_attempts += 1
+                pending.add(tavily_task)
 
-        if firecrawl_task is None or (
-            direct_task is not None and direct_task.done() and isinstance(direct_task.result(), DirectThin)
-        ):
-            start_jina()
+            def start_jina() -> None:
+                nonlocal jina_task
+                if jina_task is None:
+                    jina_task = asyncio.create_task(_read_with_jina(url, deadline, jina))
+                    pending.add(jina_task)
 
-        while pending:
-            remaining = deadline - _monotonic()
-            if remaining <= 0:
-                break
-            done, pending = await asyncio.wait(
-                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-            )
-            if direct_task in done:
-                if isinstance(page := direct_task.result(), DirectPage):
-                    return respond(page.content, page.title, "direct", 1)
-                if isinstance(page, DirectThin):
-                    start_jina()
-            if tavily_task in done and (extracted := tavily_task.result()) is not None:
-                return respond(extracted[0], extracted[1], "tavily", provider_attempts)
-            if firecrawl_task in done:
-                scraped = firecrawl_task.result()
-                if isinstance(scraped, tuple):
-                    return respond(scraped[0], scraped[1], "firecrawl", provider_attempts)
-                if isinstance(scraped, PageError) and scraped.gone:
-                    page_gone = scraped.status
-                    break
-                if isinstance(scraped, PageError):
-                    firecrawl_page_status = scraped.status
+            if firecrawl_task is None or (
+                direct_task is not None and direct_task.done() and isinstance(direct_task.result(), DirectThin)
+            ):
                 start_jina()
-            if jina_task is not None and jina_task in done:
-                jina_task.result()
-                if jina.response is not None:
-                    return respond(
-                        jina.response.text,
-                        jina.response.headers.get("x-title"),
-                        "jina",
-                        jina.attempts + provider_attempts,
-                    )
-                if jina.page_status in PAGE_GONE_STATUSES:
-                    page_gone = jina.page_status
+
+            while pending:
+                remaining = deadline - _monotonic()
+                if remaining <= 0:
                     break
+                done, pending = await asyncio.wait(
+                    pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+                if direct_task in done:
+                    page = direct_task.result()
+                    if isinstance(page, DirectPage):
+                        return respond(page.content, page.title, "direct", 1)
+                    if isinstance(page, DirectUnsafe):
+                        unsafe_target = True
+                        break
+                    if isinstance(page, DirectThin):
+                        start_jina()
+                if tavily_task in done and (extracted := tavily_task.result()) is not None:
+                    return respond(extracted[0], extracted[1], "tavily", provider_attempts)
+                if firecrawl_task in done:
+                    scraped = firecrawl_task.result()
+                    if isinstance(scraped, tuple):
+                        return respond(scraped[0], scraped[1], "firecrawl", provider_attempts)
+                    if isinstance(scraped, PageError) and scraped.gone:
+                        page_gone = scraped.status
+                        break
+                    if isinstance(scraped, PageError):
+                        firecrawl_page_status = scraped.status
+                    start_jina()
+                if jina_task is not None and jina_task in done:
+                    jina_task.result()
+                    if jina.response is not None:
+                        return respond(
+                            jina.response.text,
+                            jina.response.headers.get("x-title"),
+                            "jina",
+                            jina.attempts + provider_attempts,
+                        )
+                    if jina.page_status in PAGE_GONE_STATUSES:
+                        page_gone = jina.page_status
+                        break
     finally:
         await _cancel(pending)
+
+    if unsafe_target:
+        detail = _error_detail(
+            kind="unsafe_url",
+            message="目标网址或跳转地址指向非公网地址",
+            retryable=False,
+            upstream_status=None,
+            attempts=jina.attempts + provider_attempts,
+            started_at=start,
+        )
+        _raise_reader_error(status_code=422, domain=domain, detail=detail)
 
     if page_gone is not None:
         detail = _error_detail(

@@ -31,6 +31,10 @@ MAX_REFERENCE_BYTES = 4 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 20.0
 MAX_REDIRECTS = 3
 FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT = ipaddress.ip_network("::/96")
+_SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
+_ALLOWED_PORTS = (None, 80, 443)
 DOH_URL = "https://cloudflare-dns.com/dns-query"
 DOH_TIMEOUT = 5.0
 _DOH_RECORD_TYPES = {"A": 1, "AAAA": 28}
@@ -101,13 +105,25 @@ def _is_public(address: str) -> bool:
     ip = ipaddress.ip_address(address.split("%", 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    return ip.is_global
+    if not ip.is_global or ip.is_multicast:
+        return False
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip not in FAKE_IP_NETWORK
+    return ip not in _NAT64_WELL_KNOWN and ip not in _IPV4_COMPAT and ip not in _SITE_LOCAL_V6
 
 
 async def _check_public(url: str, client: httpx.AsyncClient) -> None:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("must be an http(s) URL")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("must not contain user credentials")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("has an invalid port") from None
+    if port not in _ALLOWED_PORTS:
+        raise ValueError("must use standard HTTP/HTTPS port")
     host = parts.hostname
     if host == "localhost" or host.endswith(".localhost"):
         raise ValueError("points to a private or local address")

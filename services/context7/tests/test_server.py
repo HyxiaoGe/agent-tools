@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import logging.config
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from app.server import (
     HTTP_CLIENT_LOGGERS,
     RedactKey,
     _configure_logging,
+    _uvicorn_log_config,
     build_server,
     upstream_client,
 )
@@ -109,12 +111,33 @@ async def test_health_route_is_served_without_mcp_handshake():
     assert response.json() == {"status": "ok"}
 
 
-def test_http_client_loggers_are_quiet_and_key_is_redacted():
+def test_http_client_loggers_are_quiet_and_key_is_redacted(capsys, caplog):
     _configure_logging(KEY)
+    logging.config.dictConfig(_uvicorn_log_config(KEY))
     assert {logging.getLogger(name).level for name in HTTP_CLIENT_LOGGERS} == {logging.WARNING}
 
     record = logging.LogRecord("x", logging.INFO, __file__, 1, "sent header %s", (f"{API_KEY_HEADER}: {KEY}",), None)
     assert RedactKey(KEY).filter(record) is True
     assert KEY not in record.getMessage()
     assert "<redacted>" in record.getMessage()
+
+    capsys.readouterr()
+    caplog.clear()
+    for logger_name in ("fastmcp.server.server", "uvicorn.error"):
+        try:
+            raise RuntimeError(f"upstream failed with {API_KEY_HEADER}: {KEY}")
+        except RuntimeError:
+            logging.getLogger(logger_name).exception(f"error {KEY}")
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1000", "POST", f"/mcp?token={KEY}", "1.1", 200
+    )
+    captured = capsys.readouterr()
+    assert KEY not in caplog.text and "<redacted>" in caplog.text
+    assert KEY not in (captured.out + captured.err)
+    assert (captured.out + captured.err).count("<redacted>") >= 3
+    from fastmcp.utilities.logging import temporary_log_level
+
+    with temporary_log_level("DEBUG"):
+        assert logging.getLogger("fastmcp").handlers == []
+    assert logging.getLogger("fastmcp").handlers == []
     assert all(isinstance(f, RedactKey) for f in logging.getLogger().handlers[0].filters)

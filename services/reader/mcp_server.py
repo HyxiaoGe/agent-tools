@@ -126,6 +126,8 @@ def classify(exc: HTTPException) -> ToolResult:
     kind = detail.get("kind")
     upstream_status = detail.get("upstream_status")
     page_status = getattr(exc, "page_status", None)
+    if kind == "unsafe_url":
+        return failure("unsafe_url", "the URL points or redirects to a private or unsafe address")
     if kind in ("page_not_found", "page_error") and isinstance(upstream_status, int):
         return _page_failure(upstream_status)
     if kind == "daily_quota_exceeded":
@@ -183,14 +185,17 @@ async def read_page_tool(read: Callable[[str, bool], Awaitable[Any]], url: str, 
     except url_safety.UrlRejected as exc:
         return failure(exc.code, exc.message)
     host = (urlsplit(target).hostname or "").lower().rstrip(".")
-    if await url_safety.resolves_to_private(host):
-        logger.warning("reader_mcp_unsafe_url domain=%s kind=private_dns", host)
-        return failure("unsafe_url", "the URL's host resolves to a private address")
     try:
-        response = await read(target, full_page)
-    except HTTPException as exc:  # main.ReadFailed；失败已在 main 里记过日志
-        return classify(exc)
-    return success(target, response)
+        if await url_safety.resolves_to_private(host):
+            logger.warning("reader_mcp_unsafe_url domain=%s kind=private_dns", host)
+            return failure("unsafe_url", "the URL's host resolves to a private address")
+        try:
+            response = await read(target, full_page)
+        except HTTPException as exc:  # main.ReadFailed；失败已在 main 里记过日志
+            return classify(exc)
+        return success(target, response)
+    finally:
+        url_safety.clear_preresolved()
 
 
 def build_mcp(read: Callable[[str, bool], Awaitable[Any]]) -> FastMCP:

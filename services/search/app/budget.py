@@ -65,15 +65,18 @@ async def reserve_provider_call(provider: str) -> None:
     calls_key = _calls_key(provider, day)
     try:
         redis = await get_redis()
-        used = await redis.incr(calls_key)
-        if used == 1:
-            await redis.expire(calls_key, _KEY_TTL_SECONDS)
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.incr(calls_key)
+            pipe.expire(calls_key, _KEY_TTL_SECONDS)
+            used, _ = await pipe.execute()
         if used > limit:
             # 被拒的不算真实调用，计数退回，只记拒绝次数。
-            await redis.decr(calls_key)
             rejected_key = _rejected_key(provider, day)
-            if await redis.incr(rejected_key) == 1:
-                await redis.expire(rejected_key, _KEY_TTL_SECONDS)
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.decr(calls_key)
+                pipe.incr(rejected_key)
+                pipe.expire(rejected_key, _KEY_TTL_SECONDS)
+                await pipe.execute()
     except Exception as exc:
         log.warning("budget_check_failed", provider=provider, error=str(exc))
         return
@@ -152,8 +155,10 @@ async def record_fallback(reason: str) -> None:
     key = _fallback_key(reason, budget_day())
     try:
         redis = await get_redis()
-        if await redis.incr(key) == 1:
-            await redis.expire(key, _KEY_TTL_SECONDS)
+        async with redis.pipeline(transaction=True) as pipe:
+            pipe.incr(key)
+            pipe.expire(key, _KEY_TTL_SECONDS)
+            await pipe.execute()
     except Exception as exc:
         log.warning("fallback_stat_failed", reason=reason, error=str(exc))
 

@@ -5,12 +5,16 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 
 import anyio
+import structlog
+
+logger = structlog.get_logger()
 
 
 def now() -> str:
@@ -67,6 +71,12 @@ ATTEMPT_FIELDS = frozenset(
 )
 
 
+_PRUNE_INTERVAL = 86400.0
+_PRUNE_BATCH_SIZE = 500
+_PRUNE_MORE_DELAY = 5.0
+_PRUNE_RETRY_DELAY = 60.0
+
+
 class UsageStore:
     """SQLite WAL 记录；提交上游前先落盘，容器重启仍能识别悬而未决的尝试。"""
 
@@ -77,20 +87,18 @@ class UsageStore:
         self._initialized = False
         self._last_prune = 0.0
 
-    def _connect(self):
+    def _connect(self, *, allow_prune: bool = True):
         # 同进程串行化初始化/写入；跨进程依靠 SQLite 的短锁等待。
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=0.15)
         try:
-            self._prepare(db)
+            self._prepare(db, allow_prune=allow_prune)
         except BaseException:
             db.close()
             raise
         return db
 
-    def _prepare(self, db) -> None:
-        deadline = time.monotonic() + 0.2
-        db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    def _prepare(self, db, *, allow_prune: bool = True) -> None:
         db.execute("PRAGMA foreign_keys=ON")
         if not self._initialized:
             db.execute("PRAGMA journal_mode=WAL")
@@ -100,6 +108,7 @@ class UsageStore:
                     outcome TEXT NOT NULL DEFAULT 'pending', data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS request_app_date ON requests(app_id, started_at);
+                CREATE INDEX IF NOT EXISTS request_started_at ON requests(started_at);
                 CREATE TABLE IF NOT EXISTS attempts (
                     attempt_id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
                     started_at TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'submitted', data TEXT NOT NULL
@@ -108,18 +117,31 @@ class UsageStore:
             """)
             db.commit()
             self._initialized = True
-        if time.monotonic() - self._last_prune >= 86400 or not self._last_prune:
+        if allow_prune and (not self._last_prune or time.monotonic() - self._last_prune >= _PRUNE_INTERVAL):
+            # 先推进时间戳再按小批量清理：单批最多删 500 条（走索引仅毫秒级），历史积压分批平滑排空，避免超时或启动崩溃循环。
+            now_mono = time.monotonic()
+            self._last_prune = now_mono
             cutoff = (datetime.now(UTC) - timedelta(days=self.retention_days)).isoformat()
-            db.execute("DELETE FROM requests WHERE started_at < ?", (cutoff,))
-            db.commit()
-            self._last_prune = time.monotonic()
+            try:
+                cur = db.execute(
+                    "DELETE FROM requests WHERE rowid IN (SELECT rowid FROM requests WHERE started_at < ? LIMIT ?)",
+                    (cutoff, _PRUNE_BATCH_SIZE),
+                )
+                db.commit()
+                if cur.rowcount >= _PRUNE_BATCH_SIZE:
+                    self._last_prune = now_mono - _PRUNE_INTERVAL + _PRUNE_MORE_DELAY
+            except Exception as exc:
+                self._last_prune = now_mono - _PRUNE_INTERVAL + _PRUNE_RETRY_DELAY
+                with suppress(sqlite3.Error):
+                    db.rollback()
+                logger.warning("usage_prune_failed", error=type(exc).__name__)
 
-    async def _run(self, operation):
+    async def _run(self, operation, *, allow_prune: bool = True):
         def run():
             if not self._lock.acquire(timeout=0.15):
                 raise OSError("Usage store is busy")
             try:
-                db = self._connect()
+                db = self._connect(allow_prune=allow_prune)
                 try:
                     with db:
                         return operation(db)
@@ -130,6 +152,22 @@ class UsageStore:
 
         with anyio.fail_after(0.5):
             return await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+
+    async def _run_read(self, operation, *, timeout: float = 5.0):
+        """WAL 只读连接不走进程内写锁 _lock，避免长 summary 查询与生图落盘或健康检查互相阻塞。"""
+        if not self._initialized:
+            await self._run(lambda _db: None, allow_prune=False)
+
+        def read_only():
+            db = sqlite3.connect(self.path, timeout=0.5)
+            try:
+                db.execute("PRAGMA query_only=ON")
+                return operation(db)
+            finally:
+                db.close()
+
+        with anyio.fail_after(timeout):
+            return await anyio.to_thread.run_sync(read_only, abandon_on_cancel=True)
 
     async def begin(self, record: dict) -> None:
         safe = {k: v for k, v in record.items() if k in REQUEST_FIELDS}
@@ -188,7 +226,10 @@ class UsageStore:
             ).fetchall()
             return requests, attempts
 
-        requests, attempts = await self._run(query)
+        if not self._last_prune or time.monotonic() - self._last_prune >= _PRUNE_INTERVAL:
+            with suppress(Exception):
+                await self._run(lambda _db: None, allow_prune=True)
+        requests, attempts = await self._run_read(query, timeout=5.0)
         records = [dict(json.loads(row), outcome=outcome) for row, outcome in requests]
         upstream = [dict(json.loads(row), outcome=outcome) for row, outcome in attempts]
         uncertain = sum(r["outcome"] in {"submitted", "timeout", "cancelled", "transport_error"} for r in upstream)
@@ -235,7 +276,7 @@ class UsageStore:
         }
 
     async def ping(self) -> bool:
-        return await self._run(lambda db: db.execute("SELECT 1").fetchone()[0]) == 1
+        return await self._run_read(lambda db: db.execute("SELECT 1").fetchone()[0], timeout=0.5) == 1
 
 
 @lru_cache(maxsize=32)

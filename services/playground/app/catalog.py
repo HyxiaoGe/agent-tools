@@ -6,6 +6,21 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+_FAKE_IPV4_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+_SITE_LOCAL_NET = ipaddress.ip_network("fec0::/10")
+
+
+def _is_public_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if not address.is_global or address.is_multicast:
+        return False
+    if isinstance(address, ipaddress.IPv4Address):
+        return address not in _FAKE_IPV4_NET
+    return address not in _NAT64_NET and address not in _IPV4_COMPAT_NET and address not in _SITE_LOCAL_NET
+
 
 class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -19,7 +34,7 @@ class Arguments(BaseModel):
 
 
 class Search(Arguments):
-    query: str = Field(min_length=1, max_length=500)
+    query: str = Field(min_length=1, max_length=400)
     count: int = Field(5, ge=1, le=10)
     recency_days: int | None = Field(None, ge=1, le=365)
 
@@ -41,7 +56,7 @@ class Read(Arguments):
             address = ipaddress.ip_address(host)
         except ValueError:
             address = None
-        if address is not None and not address.is_global:
+        if address is not None and not _is_public_ip(address):
             raise ValueError("不支持本地或内网地址")
         # DNS 与重定向检查由现有 reader 工具执行，这里不直接访问用户提供的网址。
         return value
@@ -60,7 +75,7 @@ class Trends(Arguments):
 
 class Places(Arguments):
     query: str = Field(min_length=1, max_length=80)
-    city: str = Field(min_length=1, max_length=80)
+    city: str = Field(min_length=1, max_length=40)
     anchor_source: Literal["none"] = "none"
     limit: int = Field(5, ge=1, le=5)
 
@@ -68,8 +83,8 @@ class Places(Arguments):
 class Route(Arguments):
     origin: str = Field(min_length=1, max_length=120)
     destination: str = Field(min_length=1, max_length=120)
-    origin_city: str = Field(min_length=1, max_length=80)
-    destination_city: str | None = Field(None, min_length=1, max_length=80)
+    origin_city: str = Field(min_length=1, max_length=40)
+    destination_city: str | None = Field(None, min_length=1, max_length=40)
     origin_source: Literal["named"] = "named"
     destination_source: Literal["named"] = "named"
     modes: list[Literal["driving", "transit", "walking", "bicycling"]] = Field(

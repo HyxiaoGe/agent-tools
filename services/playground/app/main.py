@@ -3,13 +3,14 @@ import json
 import re
 import sqlite3
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+import anyio
 import httpx
 import nh3
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from markdown_it import MarkdownIt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -22,7 +23,9 @@ from app.upstream import UpstreamError, call_tool
 
 STATIC = Path(__file__).parent / "static"
 IMAGE_FILE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:png|jpeg|jpg|webp)")
+ASCII_DIGITS = re.compile(r"[0-9]+")
 MAX_IMAGE = 20 * 1024 * 1024
+MAX_IMAGE_CONCURRENT = 4
 MARKDOWN = MarkdownIt("commonmark", {"html": False}).enable("table")
 MESSAGES = {
     "not_configured": "在线试用尚未配置，请先为页面服务配置服务端产品密钥。",
@@ -54,6 +57,18 @@ class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tool: str = Field(max_length=80)
     arguments: dict = Field(default_factory=dict)
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, on_close, **kwargs):
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
 
 
 def error(code, status, message=None, **extra):
@@ -105,13 +120,14 @@ def create_app(config=None, *, transport=None):
             base_url=settings.gateway_url,
             headers={"Authorization": "Bearer " + settings.api_key.get_secret_value()},
             timeout=httpx.Timeout(160, connect=5),
-            limits=httpx.Limits(max_connections=settings.max_concurrent + 2),
+            limits=httpx.Limits(max_connections=settings.max_concurrent + MAX_IMAGE_CONCURRENT + 2),
             follow_redirects=False,
             trust_env=False,
             transport=transport,
         ) as client:
             app.state.gateway = client
             app.state.limiter = Limiter(settings)
+            app.state.image_slots = asyncio.Semaphore(MAX_IMAGE_CONCURRENT)
             yield
 
     app = FastAPI(title="agent-tools playground", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -123,25 +139,82 @@ def create_app(config=None, *, transport=None):
             return error("page_not_found", 404)
         if not settings.configured:
             return error("not_configured", 503)
+        slots = request.app.state.image_slots
         try:
-            async with request.app.state.gateway.stream(
-                "GET", f"/image/static/images/{filename}", timeout=20
-            ) as upstream:
-                if upstream.status_code != 200:
-                    return error("page_not_found", 404) if upstream.status_code == 404 else error("upstream_error", 502)
-                mime = upstream.headers.get("content-type", "").split(";", 1)[0].lower()
-                if mime not in {"image/png", "image/jpeg", "image/webp"}:
-                    return error("invalid_response", 502)
-                body = bytearray()
-                async for chunk in upstream.aiter_bytes():
-                    if len(body) + len(chunk) > MAX_IMAGE:
-                        return error("response_too_large", 502)
-                    body.extend(chunk)
-                return Response(bytes(body), media_type=mime)
+            async with asyncio.timeout(5):
+                await slots.acquire()
+        except TimeoutError:
+            return error("rate_limited", 429)
+
+        upstream = None
+        settled = False
+
+        async def settle():
+            nonlocal settled
+            if settled:
+                return
+            settled = True
+            try:
+                if upstream is not None:
+                    with suppress(Exception), anyio.CancelScope(shield=True):
+                        await upstream.aclose()
+            finally:
+                slots.release()
+
+        try:
+            req = request.app.state.gateway.build_request(
+                "GET",
+                f"/image/static/images/{filename}",
+                headers={"Accept-Encoding": "identity"},
+                timeout=20,
+            )
+            upstream = await request.app.state.gateway.send(req, stream=True)
+            if upstream.status_code != 200:
+                status = upstream.status_code
+                await settle()
+                return error("page_not_found", 404) if status == 404 else error("upstream_error", 502)
+            mime = upstream.headers.get("content-type", "").split(";", 1)[0].lower()
+            encoding = upstream.headers.get("content-encoding", "").strip().lower()
+            if mime not in {"image/png", "image/jpeg", "image/webp"} or encoding not in {"", "identity"}:
+                await settle()
+                return error("invalid_response", 502)
+            length = upstream.headers.get("content-length", "").strip()
+            if not ASCII_DIGITS.fullmatch(length):
+                await settle()
+                return error("invalid_response", 502)
+            expected_bytes = int(length)
+            if expected_bytes > MAX_IMAGE:
+                await settle()
+                return error("response_too_large", 502)
+
+            async def body_stream():
+                sent = 0
+                try:
+                    # 请求已限定 Accept-Encoding: identity 且上面拒绝了任何非 identity 的 Content-Encoding，
+                    # 因此 aiter_bytes 走 IdentityDecoder 原样流式产出，同时兼容 MockTransport 预置 content 的响应。
+                    async for chunk in upstream.aiter_bytes():
+                        sent += len(chunk)
+                        if sent > expected_bytes:
+                            return
+                        yield chunk
+                except httpx.HTTPError:
+                    # 响应头已发出时不再向外抛异常制造 ASGI 噪音；客户端会按 Content-Length 不足判定失败，不缓存残图。
+                    return
+                finally:
+                    await settle()
+
+            return _GuardedStreamingResponse(
+                body_stream(), on_close=settle, media_type=mime, headers={"Content-Length": length}
+            )
         except httpx.TimeoutException:
+            await settle()
             return error("timeout", 504)
         except httpx.HTTPError:
+            await settle()
             return error("upstream_error", 502)
+        except BaseException:
+            await settle()
+            raise
 
     @app.middleware("http")
     async def response_headers(request, call_next):
@@ -152,7 +225,9 @@ def create_app(config=None, *, transport=None):
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: http:; "
             "connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
         )
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/images/") and response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=86400, immutable"
+        elif request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         elif request.url.path.startswith("/assets/"):
             response.headers["Cache-Control"] = "no-cache"

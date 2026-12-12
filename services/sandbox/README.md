@@ -65,10 +65,10 @@
 | 状态 | code | 含义 |
 | --- | --- | --- |
 | 400 | `invalid_path` / `not_a_file` / `not_a_directory` / `is_a_directory` / `invalid_workspace` / `missing_caller` | 参数不对 |
-| 404 | `not_found` / `workspace_not_found` | 文件或工作区不存在 |
-| 409 | `workspace_busy` | 这个工作区还有命令在跑（文件操作等 10 秒、跑命令等 20 秒后放弃） |
+| 404 | `not_found` / `workspace_not_found` | 文件或工作区不存在（含已有工作区在 `/run` 排队等待全局槽期间被 `DELETE` 删除） |
+| 409 | `workspace_busy` | 这个工作区还有命令在跑或文件操作未结束（文件操作等 10 秒、跑命令在 20 秒总排队预算内等；排队等全局槽期间不锁文件读取） |
 | 409 | `workspace_corrupted` | `uploads/` 被换掉了，删掉工作区重来 |
-| 413 | `file_too_large` / `too_large` / `workspace_over_quota` | 文件太大，或工作区已经超限（1 GiB / 5000 个目录项），先删东西 |
+| 413 | `file_too_large` / `too_large` / `workspace_over_quota` | 文件太大，或工作区超限（1 GiB / 5000 个目录项，`PUT /file` 与 `/run` 均检查），先删东西 |
 | 503 | `sandbox_busy` | 别的命令占着（同时只跑 1 条，排队 20 秒还轮不到），带 `Retry-After` |
 | 503 | `sandbox_unavailable` | 起不了容器（Docker、gVisor 或镜像不在），`/health` 的 `reason` 里有原因 |
 

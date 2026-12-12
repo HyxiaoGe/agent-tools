@@ -171,7 +171,10 @@ class RoutingPolicy:
     def tool_aspect_ratios(self) -> tuple[str, ...]:
         chain = {self.default_model, *self.quality_models.values(), *self.fallback_models}
         active = [m for m in chain if m in self.models]
-        return tuple(r for r in GEMINI_FLASH_31_ASPECT_RATIOS if all(self.supports_aspect_ratio(m, r) for m in active))
+        ratios = tuple(
+            r for r in GEMINI_FLASH_31_ASPECT_RATIOS if all(self.supports_aspect_ratio(m, r) for m in active)
+        )
+        return ratios or ("1:1",)
 
     def snapshot(self) -> dict[str, object]:
         return {
