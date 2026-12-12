@@ -530,7 +530,7 @@ async def _invoke_model(
     prompt_ctx: PromptRenderContext = PromptRenderContext(),
 ) -> tuple[bytes, str]:
     info = policy.models[model]
-    prompt_cfg = load_model_prompt(model, info.provider, settings)
+    prompt_cfg = load_model_prompt(info.id, info.provider, settings)
     rendered_prompt = prompt_cfg.render(
         request.prompt,
         style=request.style,

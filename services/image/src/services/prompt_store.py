@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -181,19 +183,33 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def _read_toml(path: Path) -> dict[str, Any]:
-    with path.open("rb") as f:
+_SAFE_NAME = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+
+
+def _contained_path(root_dir: Path, rel_path: str) -> Path:
+    """校验解析后的真实路径仍在指定提示词根目录内（防目录穿越与外部符号链接）。"""
+    root = os.path.realpath(root_dir)
+    full = os.path.realpath(os.path.join(root, rel_path))
+    if not full.startswith(root + os.sep):
+        raise ValueError("Prompt path escapes prompts directory")
+    return Path(full)
+
+
+def _read_toml(root_dir: Path, rel_path: str) -> dict[str, Any]:
+    safe_path = _contained_path(root_dir, rel_path)
+    with safe_path.open("rb") as f:
         data = tomllib.load(f)
     if not isinstance(data, dict):
-        raise ValueError(f"TOML root in {path} must be a table")
+        raise ValueError(f"TOML root in {safe_path} must be a table")
     return data
 
 
-def _file_sig(path: Path) -> tuple[int, int] | None:
+def _file_sig(root_dir: Path, rel_path: str) -> tuple[int, int] | None:
     try:
-        st = path.stat()
+        safe_path = _contained_path(root_dir, rel_path)
+        st = safe_path.stat()
         return (st.st_mtime_ns, st.st_size)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return None
 
 
@@ -215,11 +231,11 @@ class _CachedLayerLoader:
     def load(
         self,
         cache_key: tuple[str, ...],
-        layers: list[tuple[Path, bool]],
+        layers: list[tuple[Path, str, bool]],
         validator: type[BaseModel],
     ) -> Any:
-        """layers: [(path, is_required), ...]，按顺序深合并并用 validator 校验。"""
-        sig = tuple((str(p), _file_sig(p)) for p, _ in layers)
+        """layers: [(root_dir, rel_path, is_required), ...]，按顺序深合并并用 validator 校验。"""
+        sig = tuple((str(root), rel, _file_sig(root, rel)) for root, rel, _ in layers)
         cached = self._cache.get(cache_key)
         if cached is not None and cached[0] == sig:
             return cached[1]
@@ -228,9 +244,9 @@ class _CachedLayerLoader:
 
         try:
             merged: dict[str, Any] = {}
-            for path, required in layers:
-                if required or path.is_file():
-                    merged = _deep_merge(merged, _read_toml(path))
+            for root, rel, required in layers:
+                if required or _contained_path(root, rel).is_file():
+                    merged = _deep_merge(merged, _read_toml(root, rel))
             parsed = validator.model_validate(merged)
         except Exception as exc:
             self._failed_sigs[cache_key] = sig
@@ -239,9 +255,9 @@ class _CachedLayerLoader:
                 return cached[1]
             # 首次加载时若热覆盖文件就坏了，退回纯内置层保底，绝不让服务不可用
             builtin_only: dict[str, Any] = {}
-            for path, required in layers:
-                if (required or path.is_file()) and path.is_relative_to(BUILTIN_PROMPTS_DIR):
-                    builtin_only = _deep_merge(builtin_only, _read_toml(path))
+            for root, rel, required in layers:
+                if root == BUILTIN_PROMPTS_DIR and (required or _contained_path(root, rel).is_file()):
+                    builtin_only = _deep_merge(builtin_only, _read_toml(root, rel))
             parsed = validator.model_validate(builtin_only)
             self._cache[cache_key] = (sig, parsed)
             return parsed
@@ -259,29 +275,28 @@ _loader = _CachedLayerLoader()
 def load_mcp_v2_prompts(settings: Settings | None = None) -> tuple[McpV2Prompts, tuple[int, int] | None]:
     """加载 /v2/mcp 提示词配置，并一并返回热覆盖文件签名供 FastMCP 判断是否需要重注册工具。"""
     ov_dir = _override_dir(settings)
-    layers: list[tuple[Path, bool]] = [(BUILTIN_PROMPTS_DIR / "mcp_v2.toml", True)]
+    layers: list[tuple[Path, str, bool]] = [(BUILTIN_PROMPTS_DIR, "mcp_v2.toml", True)]
     ov_sig = None
     if ov_dir is not None:
-        ov_path = ov_dir / "mcp_v2.toml"
-        ov_sig = _file_sig(ov_path)
-        layers.append((ov_path, False))
+        ov_sig = _file_sig(ov_dir, "mcp_v2.toml")
+        layers.append((ov_dir, "mcp_v2.toml", False))
     key = ("mcp_v2", str(ov_dir or ""))
     return _loader.load(key, layers, McpV2Prompts), ov_sig
 
 
 def load_mcp_legacy_prompts(settings: Settings | None = None) -> McpLegacyPrompts:
     ov_dir = _override_dir(settings)
-    layers: list[tuple[Path, bool]] = [(BUILTIN_PROMPTS_DIR / "mcp_legacy.toml", True)]
+    layers: list[tuple[Path, str, bool]] = [(BUILTIN_PROMPTS_DIR, "mcp_legacy.toml", True)]
     if ov_dir is not None:
-        layers.append((ov_dir / "mcp_legacy.toml", False))
+        layers.append((ov_dir, "mcp_legacy.toml", False))
     return _loader.load(("mcp_legacy", str(ov_dir or "")), layers, McpLegacyPrompts)
 
 
 def load_reference_judge_prompts(settings: Settings | None = None) -> ReferenceJudgePrompts:
     ov_dir = _override_dir(settings)
-    layers: list[tuple[Path, bool]] = [(BUILTIN_PROMPTS_DIR / "reference_judge.toml", True)]
+    layers: list[tuple[Path, str, bool]] = [(BUILTIN_PROMPTS_DIR, "reference_judge.toml", True)]
     if ov_dir is not None:
-        layers.append((ov_dir / "reference_judge.toml", False))
+        layers.append((ov_dir, "reference_judge.toml", False))
     return _loader.load(("reference_judge", str(ov_dir or "")), layers, ReferenceJudgePrompts)
 
 
@@ -293,17 +308,21 @@ def load_model_prompt(
     custom_toml: Path | None = None,
 ) -> ModelPromptConfig:
     """按「家族基线 -> 内置单模型覆盖 -> 运行期家族覆盖 -> 运行期单模型覆盖 -> 评测指定 custom_toml」顺序加载。"""
+    if not _SAFE_NAME.fullmatch(model_id):
+        raise ValueError("Invalid model_id for prompt loading")
     family = PROVIDER_FAMILY.get(provider, "gemini")
-    layers: list[tuple[Path, bool]] = [
-        (BUILTIN_PROMPTS_DIR / "models" / f"{family}.toml", True),
-        (BUILTIN_PROMPTS_DIR / "models" / f"{model_id}.toml", False),
+    family_rel = os.path.join("models", f"{family}.toml")
+    model_rel = os.path.join("models", f"{model_id}.toml")
+    layers: list[tuple[Path, str, bool]] = [
+        (BUILTIN_PROMPTS_DIR, family_rel, True),
+        (BUILTIN_PROMPTS_DIR, model_rel, False),
     ]
     ov_dir = _override_dir(settings)
     if ov_dir is not None:
-        layers.append((ov_dir / "models" / f"{family}.toml", False))
-        layers.append((ov_dir / "models" / f"{model_id}.toml", False))
+        layers.append((ov_dir, family_rel, False))
+        layers.append((ov_dir, model_rel, False))
     if custom_toml is not None:
-        layers.append((custom_toml, True))
+        layers.append((custom_toml.parent, custom_toml.name, True))
     key = ("model", family, model_id, str(ov_dir or ""), str(custom_toml or ""))
     return _loader.load(key, layers, ModelPromptConfig)
 
