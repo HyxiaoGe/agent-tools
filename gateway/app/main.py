@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from app.auth import AuthError, authenticate, authorize_service
+from app.auth import AuthError, authenticate, authorize_service, validate_service_headers
 from app.config import Settings, Upstream
 from app.daily_report import run_daily_report_loop
 from app.feishu import send_feishu_text
@@ -55,6 +55,7 @@ _HEALTH_PATHS = {
     "tmap": "health",
     "maps": "health",
     "sandbox": "health",
+    "feishu": "health",
 }
 logger = logging.getLogger("gateway")
 
@@ -171,6 +172,7 @@ def create_app(
             caller = None if _is_public(service, path, request.method) else authenticate(settings, request.headers)
             if caller is not None:
                 authorize_service(settings, caller, service)
+                validate_service_headers(service, request.headers)
         except AuthError as exc:
             if exc.status_code == 403:
                 logger.warning("service_not_allowed", extra={"service": service, "app_id": caller.app_id})

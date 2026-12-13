@@ -13,7 +13,20 @@ from app.main import create_app
 from app.usage import UsageRecord, UsageStore, now_iso
 from app.usage_report import summarize
 
-SERVICES = ("image", "search", "reader", "trends", "amap", "context7", "weather", "flyai", "tmap", "maps", "sandbox")
+SERVICES = (
+    "image",
+    "search",
+    "reader",
+    "trends",
+    "amap",
+    "context7",
+    "weather",
+    "flyai",
+    "tmap",
+    "maps",
+    "sandbox",
+    "feishu",
+)
 FUSION_KEY = "fusion-test-key"
 VALIDATION_KEY = "validation-test-key"
 
@@ -450,6 +463,7 @@ async def test_generated_images_are_public_and_not_recorded(client, upstreams, s
         ("tmap", "/tmap/health", "/health"),
         ("maps", "/maps/health", "/health"),
         ("sandbox", "/sandbox/health", "/health"),
+        ("feishu", "/feishu/health", "/health"),
     ],
 )
 async def test_health_checks_are_public_and_not_recorded(client, upstreams, settings, service, path, upstream_path):
@@ -652,3 +666,78 @@ async def test_sandbox_allows_up_to_20mb_body(settings, upstreams):
             too_big = await http.put("/sandbox/v1/workspaces/w1/file?path=a.bin", content=b"x" * 21, headers=auth())
     assert ok.status_code == 200
     assert too_big.status_code == 413
+
+
+async def test_feishu_is_not_in_default_product_services(client, upstreams):
+    response = await client.post(
+        "/feishu/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers=auth(),
+    )
+    assert response.status_code == 403
+    assert response.json()["error"] == "service_not_allowed"
+    assert upstreams.requests["feishu"] == []
+
+
+async def test_feishu_user_token_passthrough_only_to_feishu_and_supports_4kb_jwt(settings, upstreams, caplog):
+    settings.products["fusion"] = ProductConfig(service_key_env="FUSION_SERVICE_KEY", services=["feishu", "search"])
+    # 模拟飞书 OAuth v3 返回的 >4KB 长 JWT 令牌（约 4500 字节）
+    long_jwt = "eyJhbGciOiJFUzI1NiJ9." + ("a" * 4400) + ".sig_12345"
+    app = create_app(settings, {name: upstreams.transport(name) for name in SERVICES})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as http:
+            r_feishu = await http.post(
+                "/feishu/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_feishu_doc"}},
+                headers=auth(**{"X-Feishu-User-Token": long_jwt}),
+            )
+            r_search = await http.post(
+                "/search/search",
+                json={"query": "hi"},
+                headers=auth(**{"X-Feishu-User-Token": long_jwt}),
+            )
+
+    assert r_feishu.status_code == 200
+    assert r_search.status_code == 200
+    (feishu_req,) = upstreams.requests["feishu"]
+    (search_req,) = upstreams.requests["search"]
+    assert feishu_req.headers["x-feishu-user-token"] == long_jwt
+    assert "x-feishu-user-token" not in search_req.headers
+    # 用量库与日志均不得记录用户令牌
+    rows_dump = json.dumps(usage_rows(settings))
+    assert long_jwt not in rows_dump
+    assert long_jwt not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "",
+        "short",
+        "eyJhbGciOiJFUzI1NiJ9 with-space",
+        "a" * 8193,
+    ],
+)
+async def test_feishu_rejects_malformed_user_token_without_falling_back_or_consuming_quota(
+    settings, upstreams, bad_token
+):
+    settings.products["fusion"] = ProductConfig(service_key_env="FUSION_SERVICE_KEY", services=["feishu"])
+    settings.service_daily_limits = "feishu=1"
+    app = create_app(settings, {name: upstreams.transport(name) for name in SERVICES})
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as http:
+            bad = await http.post(
+                "/feishu/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_feishu_doc"}},
+                headers=auth(**{"X-Feishu-User-Token": bad_token}),
+            )
+            # 随后一次不带用户令牌的合法调用仍应放行（说明前一次畸形头未占掉那 1 次配额）
+            good = await http.post(
+                "/feishu/mcp",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_feishu_doc"}},
+                headers=auth(),
+            )
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "invalid_caller_header"
+    assert good.status_code == 200
+    assert len(upstreams.requests["feishu"]) == 1

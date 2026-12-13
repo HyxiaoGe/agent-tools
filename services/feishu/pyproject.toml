@@ -1,0 +1,33 @@
+[project]
+name = "agent-tools-feishu"
+version = "0.1.0"
+description = "飞书云文档、知识库与多维表格 MCP 服务（支持应用身份模式 A 与用户令牌透传模式 B）"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic-settings>=2.6.0",
+    "fastmcp>=4.1,<5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "anyio>=4.0.0",
+    "ruff>=0.9.0",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# 给模型看的英文工具说明按段落书写，不强制折行
+"app/mcp_server.py" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

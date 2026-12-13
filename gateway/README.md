@@ -20,6 +20,7 @@ agent-tools 的统一入口。调用方只配一个地址和一把产品密钥�
 | `/tmap/...` | tmap-mcp（腾讯地图官方 MCP 的代理，`/tmap/mcp`；按 key 计每日配额，产品要在 `services` 里写明） |
 | `/maps/...` | maps-service（地图组合层，`/maps/mcp`：地点搜索、路线对比两个工具，先高德后腾讯；付费服务，产品要在 `services` 里写明） |
 | `/sandbox/...` | sandbox-service（沙箱执行：`PUT` / `GET /sandbox/v1/workspaces/{id}/file` 存取文件，`POST .../run` 跑命令；产品要在 `services` 里写明） |
+| `/feishu/...` | feishu-service（飞书云文档、知识库与多维表格 MCP 服务，`/feishu/mcp` 与内部换票 `/feishu/v1/oauth/token`；产品要在 `services` 里写明） |
 
 `GET /health` 不需要密钥。生图结果图片 `GET|HEAD /image/static/...` 本身就是公开地址，也不需要密钥、不记账。路径里含 `.` / `..` 段一律 400，防止借公开前缀绕过鉴权。
 
@@ -30,6 +31,7 @@ agent-tools 的统一入口。调用方只配一个地址和一把产品密钥�
 | `X-Caller-User` | `[a-zA-Z0-9_.:@-]{1,128}` | 产品内的用户 ID，只用于统计 |
 | `X-Caller-Scene` | `[a-z][a-z0-9_]{0,63}` | 场景，如 `chat_image`、`image_edit`、`chat_search` |
 | `X-Request-ID` | `[a-zA-Z0-9_.:-]{1,128}` | 与调用方的 run 关联 |
+| `X-Feishu-User-Token` | `[A-Za-z0-9._~+/=-]{8,8192}` | 飞书用户 OAuth v3 令牌（模式 B，仅在调用 `/feishu/...` 时校验并透传给 `feishu-service`，调用其他服务时统一剥离，不落库不进日志） |
 
 格式不对返回 400。产品身份只来自密钥：调用方自带的 `X-Caller-App`、`X-Image-User` 等身份头会被丢弃，由网关重写后再转给上游——上游收到 `X-Caller-App` / `X-Caller-User` / `X-Caller-Scene`；image-service 额外收到原 `Authorization` 和 `X-Image-User` / `X-Image-Scene`（它仍按同一把产品密钥选方舟凭证、记生图用量）。
 
@@ -50,10 +52,10 @@ agent-tools 的统一入口。调用方只配一个地址和一把产品密钥�
 
 最外层的兜底：防止批量实验或失控循环把付费上游打穿。`SERVICE_DAILY_LIMITS`（`服务=次数`，逗号分隔，北京时间自然日）控制各服务每天最多转发多少次调用，超出直接返回 429，不转发，记账为 `outcome=limited`。
 
-- 默认 `search=2000,reader=1000,image=200,weather=1000,amap=1000,tmap=1000,maps=300,flyai=100,sandbox=500`，约为 10-23 ~ 11-01 单日峰值的 5~25 倍（maps 是 11-04 新加的，暂定 300；sandbox 是 11-12 新加的，不花钱，防的是失控循环占住 dev 的 CPU，暂定 500）；未列出的服务（免费的 trends、context7）不限，`0` 表示当天一律拒绝。写了不存在的服务名，网关起不来。
+- 默认 `search=2000,reader=1000,image=200,weather=1000,amap=1000,tmap=1000,maps=300,flyai=100,sandbox=500,feishu=500`，约为 10-23 ~ 11-01 单日峰值的 5~25 倍（maps 是 11-04 新加的，暂定 300；sandbox 是 11-12 新加的，不花钱，防的是失控循环占住 dev 的 CPU，暂定 500；feishu 默认 500）；未列出的服务（免费的 trends、context7）不限，`0` 表示当天一律拒绝。写了不存在的服务名，网关起不来。
 - 只算真正的调用：REST 请求和 MCP `tools/call`。MCP 握手（`initialize`、`tools/list`、SSE）不算也不拦，会话可以照常建立。产品上传、按 id 取、删 image-service 存着的图（`POST /image/v1/images`、`GET` / `DELETE /image/v1/images/{id}`）也不算不拦：页面每看一次图就取一次，用户发的图要先传上去，都不是生图；日报里也不计入。sandbox 只算跑命令（`POST /sandbox/v1/workspaces/{id}/run`），往工作区放文件、取文件、列文件、停止、删除不算不拦。
 - 按产品的上限：`PRODUCTS` 里每个产品可写 `daily_limits`（如 `{"flyai": 50}`），和服务总上限同时生效，用于几个产品共用一份付费额度时不让一个产品用光全天额度。只能写该产品放行了的服务，写错网关起不来；没写的服务只受总上限。
-- 转发前先占一次，转发结束后这几种退回、不占上限：网关连接池满没转出去（`busy`），服务在响应头里声明这次没调上游（`X-Upstream-Calls: 0`，记账 `outcome=rejected`，这个头不转给调用方）。不按状态码推断：reader 调完付费上游、原网页不存在时也回 404。目前 flyai（参数不合法、并发满）和 sandbox（参数不合法、排队没轮到、起不了容器）会声明。
+- 转发前先占一次，转发结束后这几种退回、不占上限：网关连接池满没转出去（`busy`），服务在响应头里声明这次没调上游（`X-Upstream-Calls: 0`，记账 `outcome=rejected`，这个头不转给调用方）。不按状态码推断：reader 调完付费上游、原网页不存在时也回 404。目前 flyai（参数不合法、并发满）、sandbox（参数不合法、排队没轮到、起不了容器）和 feishu（本地参数或模式拦截未调飞书接口）会声明。
 - 计数在内存里，每天第一次用到时从用量记录补回当天已占的次数（同一口径），重启不清零；被拦下的请求不计入。
 - 用到 `LIMIT_ALERT_RATIO`（默认 0.8）和用满时各推一次飞书巡检群（`LIMIT_ALERT_WEBHOOK` / `LIMIT_ALERT_SIGN_SECRET`，留空只写日志），每个服务、每个产品的上限每天各一次。
 - 服务内部还有按上游的额度（search、image、reader 各自的 `PROVIDER_DAILY_LIMITS`），通常先触发。
