@@ -650,10 +650,9 @@ class FeishuClient:
             else:
                 err_code, status_code, msg = ("oauth_exchange_failed", 400, "Feishu OAuth token request was rejected.")
             logger.warning(
-                "feishu_oauth_token_failed status=%s feishu_code=%s error_code=%s",
+                "feishu_oauth_token_failed status=%s feishu_code=%s",
                 resp.status_code,
                 feishu_code,
-                err_code,
             )
             raise FeishuError(
                 err_code, msg, retryable=status_code >= 500, status_code=status_code, feishu_code=feishu_code
@@ -681,7 +680,11 @@ class FeishuClient:
                     user_token=access_token,
                 )
             except FeishuError as err:
-                logger.warning("feishu_oauth_user_info_failed error_code=%s", err.code)
+                logger.warning(
+                    "feishu_oauth_user_info_failed status=%s feishu_code=%s",
+                    err.status_code,
+                    err.feishu_code,
+                )
                 result["warnings"] = ["user_info_unavailable"]
             except Exception:
                 logger.exception("feishu_oauth_user_info_unexpected_error")
