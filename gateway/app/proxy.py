@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from app.auth import Caller
+from app.auth import FEISHU_USER_TOKEN_HEADER, FEISHU_USER_TOKEN_PATTERN, Caller
 from app.config import Upstream
 from app.usage import UsageRecord, UsageStore, now_iso
 
@@ -96,7 +96,15 @@ def mcp_tool_name(path: str, body: bytes | bytearray, method: str = "POST") -> s
 
 # 调用方声明身份用的头只在网关这一层有效，转给上游前统一重写，不能被调用方直接塞给上游。
 _CALLER_HEADERS = frozenset(
-    {"authorization", "x-caller-app", "x-caller-user", "x-caller-scene", "x-image-user", "x-image-scene"}
+    {
+        "authorization",
+        "x-caller-app",
+        "x-caller-user",
+        "x-caller-scene",
+        "x-image-user",
+        "x-image-scene",
+        FEISHU_USER_TOKEN_HEADER,
+    }
 )
 
 
@@ -130,6 +138,10 @@ def _caller_headers(service: str, headers: Headers, caller: Caller) -> list[tupl
             forwarded.append(("x-image-user", caller.user))
         if caller.scene:
             forwarded.append(("x-image-scene", caller.scene))
+    elif service == "feishu":
+        values = headers.getlist(FEISHU_USER_TOKEN_HEADER)
+        if len(values) == 1 and FEISHU_USER_TOKEN_PATTERN.fullmatch(values[0]):
+            forwarded.append((FEISHU_USER_TOKEN_HEADER, values[0]))
     return forwarded
 
 

@@ -19,7 +19,20 @@ pytestmark = pytest.mark.anyio
 
 FUSION_KEY = "fusion-test-key"
 LINGDRAFT_KEY = "lingdraft-test-key"
-SERVICES = ("image", "search", "reader", "trends", "amap", "context7", "weather", "flyai", "tmap", "maps", "sandbox")
+SERVICES = (
+    "image",
+    "search",
+    "reader",
+    "trends",
+    "amap",
+    "context7",
+    "weather",
+    "flyai",
+    "tmap",
+    "maps",
+    "sandbox",
+    "feishu",
+)
 INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
 TOOL_CALL = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_latest_news"}}
 

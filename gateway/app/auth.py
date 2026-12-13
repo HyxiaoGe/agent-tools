@@ -12,6 +12,9 @@ from app.config import Settings
 _USER_PATTERN = re.compile(r"[a-zA-Z0-9_.:@-]{1,128}")
 _SCENE_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _REQUEST_ID_PATTERN = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+FEISHU_USER_TOKEN_HEADER = "x-feishu-user-token"
+# 飞书 OAuth v3 用户令牌一般 1~2KB（官方建议预留 4KB 存储），上限放宽到 8KB，严禁控制字符与空白。
+FEISHU_USER_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/=-]{8,8192}")
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,17 @@ def authorize_service(settings: Settings, caller: Caller, service: str) -> None:
     """付费服务按产品放行：不在该产品 services 里的服务一律 403，不转发。"""
     if service not in settings.allowed_services(caller.app_id):
         raise AuthError(403, "service_not_allowed", f"This product is not allowed to call {service}.")
+
+
+def validate_service_headers(service: str, headers: Headers) -> None:
+    """校验按服务专用的透传请求头；畸形头直接 400 拒绝，避免被静默剥离后误回落到应用身份模式。"""
+    if service != "feishu":
+        return
+    values = headers.getlist(FEISHU_USER_TOKEN_HEADER)
+    if not values:
+        return
+    if len(values) != 1 or not FEISHU_USER_TOKEN_PATTERN.fullmatch(values[0]):
+        raise AuthError(400, "invalid_caller_header", f"{FEISHU_USER_TOKEN_HEADER} is malformed.")
 
 
 def authenticate(settings: Settings, headers: Headers) -> Caller:

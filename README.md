@@ -1,6 +1,6 @@
 # agent-tools
 
-给 AI Agent 用的工具服务：生图 / 改图、联网搜索、网页正文读取、热榜查询、地图（高德 / 腾讯）、技术文档、天气与航班 / 高铁查询、在隔离的沙箱里跑命令。调用方只配一个地址和一把产品密钥，由网关统一鉴权、记账和转发。[Fusion](https://github.com/HyxiaoGe/fusion) 的生图、联网搜索和网页读取都由这里提供。
+给 AI Agent 用的工具服务：生图 / 改图、联网搜索、网页正文读取、热榜查询、地图（高德 / 腾讯）、技术文档、天气与航班 / 高铁查询、飞书云文档与多维表格、在隔离的沙箱里跑命令。调用方只配一个地址和一把产品密钥，由网关统一鉴权、记账和转发。[Fusion](https://github.com/HyxiaoGe/fusion) 的生图、联网搜索和网页读取都由这里提供。
 
 ```mermaid
 flowchart LR
@@ -16,6 +16,7 @@ flowchart LR
         F["flyai<br/>FlyAI 出行适配器"]
         M["tmap<br/>腾讯地图 MCP 代理"]
         MP["maps<br/>地图组合层"]
+        FS["feishu<br/>飞书文档 / 多维表格"]
     end
     subgraph sandboxnet["单独的内网：只有网关能访问"]
         SB["sandbox<br/>沙箱里跑命令"]
@@ -29,11 +30,13 @@ flowchart LR
     G --> F
     G --> M
     G --> MP
+    G --> FS
     G --> SB
     I --> IP["Seedream / Gemini"]
     S --> SP["Brave / Tavily / Firecrawl / DeepSeek"]
     R --> RP["直连 / Firecrawl / Tavily / Jina"]
     MP --> MPP["高德 → 腾讯 Web 服务"]
+    FS --> FSP["飞书开放平台"]
     SB --> SBP["gVisor 一次性容器<br/>断网 · 只读 · 有上限"]
 ```
 
@@ -51,6 +54,7 @@ flowchart LR
 | [tmap](services/tmap/README.md) | 腾讯地图：地点搜索、逆地址解析、路线与距离矩阵（官方 MCP 的代理，服务端持有密钥、只放行只读工具） | MCP |
 | [maps](services/maps/README.md) | 地图组合层：MCP 工具 `place_search`、`route_compare`（地名解析、重名、当前位置、整理结果，Fusion 和灵稿共用）；直接调高德、腾讯的 Web 服务，每次上游请求先高德，额度用尽或出错时转腾讯 | MCP |
 | [sandbox](services/sandbox/README.md) | 沙箱执行：给一个工作目录、跑一条命令、交回输出和产出的文件；每条命令一个 gVisor 隔离的一次性容器，断网、根文件系统只读、有内存 / CPU / 进程数 / 时间上限，预装 Python 数据分析的包和出文档的命令（Markdown 转 PDF / Word、PPT 排成 PDF） | REST |
+| [feishu](services/feishu/README.md) | 飞书云文档、知识库与多维表格：MCP 工具 `read_feishu_doc`、`create_feishu_doc`、`read_feishu_bitable`、`search_feishu_docs`（支持自建应用模式 A 与用户令牌透传模式 B），以及内部 OAuth v3 换票接口 | MCP + REST |
 
 ## 工具展示与在线试用
 
@@ -60,7 +64,7 @@ flowchart LR
 
 ### 身份只来自密钥，下游不各自鉴权
 
-网关按 `Authorization` 里的产品密钥认定调用方，再按产品配置放行服务（付费服务要逐个产品写明才可调用），丢弃调用方自带的身份头再重写转发，下游收到的产品、用户、场景都可信。search / reader / trends / amap / context7 / weather / flyai / tmap / maps / sandbox 自身不做鉴权，只接入专用内网（sandbox 单独一个，里面只有它和网关），外部和其他容器都只能经网关访问；路径里含 `.` / `..` 段一律拒绝，防止借公开前缀绕过鉴权。每个请求记一行用量（产品、用户、场景、请求 ID、MCP 工具名、耗时），可以按产品、场景和工具统计调用量。
+网关按 `Authorization` 里的产品密钥认定调用方，再按产品配置放行服务（付费服务要逐个产品写明才可调用），丢弃调用方自带的身份头再重写转发，下游收到的产品、用户、场景都可信。search / reader / trends / amap / context7 / weather / flyai / tmap / maps / feishu / sandbox 自身不做鉴权，只接入专用内网（sandbox 单独一个，里面只有它和网关），外部和其他容器都只能经网关访问；路径里含 `.` / `..` 段一律拒绝，防止借公开前缀绕过鉴权。每个请求记一行用量（产品、用户、场景、请求 ID、MCP 工具名、耗时），可以按产品、场景和工具统计调用量。
 
 ### 慢服务不拖垮其他服务
 

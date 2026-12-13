@@ -1,0 +1,27 @@
+name: feishu
+services:
+  feishu-service:
+    build: .
+    # dev 部署时由 deploy-from-acr.sh 传入本次提交的镜像（agent-tools/<服务>:<短 SHA>）；未传时用当前已部署的版本，本地开发会按 build 构建。
+    image: ${AGENT_TOOLS_IMAGE:-agent-tools/feishu:current}
+    container_name: feishu-service
+    # 首次上线尚未配好 .env 时允许容器先行启动，由 /health 报告 configured: false。
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8096
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+    # 自身无鉴权，只在专用网络里，经网关 /feishu/... 访问；要访问公网飞书开放平台，网络不能是 internal。
+    networks:
+      - agent-tools
+
+networks:
+  agent-tools:
+    external: true
+    name: agent-tools-internal
